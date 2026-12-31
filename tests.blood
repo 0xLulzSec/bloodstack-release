@@ -1278,3 +1278,34 @@ test "negative r3: tar zip artifact member path names" {
         assert checksum_entry(Artifact.new(name.clone(), bytes_of("x"))) is .Ok(_)
     }
 }
+
+test "negative audit: invalid utf8 escapes do not blind credential scan" {
+    for bad in ["https://example.com/x%5CuD800?token=abc123xyz",
+        "https://example.com/%C0%AFghp_1234567890abcdefghij",
+        "https://example.com/%F4%90%80%80ghp_1234567890abcdefghij",
+        "https://example.com/&#55296;ghp_1234567890abcdefghij"] {
+        let p = provenance_fixture()
+        p.builder_id = bad.clone()
+        assert validate_provenance(p) is .Err(_)
+    }
+    let param = provenance_fixture()
+    param.parameters = [NameValue.new("channel", "\\uD800ghp_1234567890abcdefghij")]
+    assert validate_provenance(param) is .Err(_)
+    assert provenance_statement_json(param) is .Err(_)
+}
+
+test "negative audit: changelog link leading space scheme refused" {
+    for bad_text in ["Mirror at [x]( //evil.example.com/x).",
+        "Mirror at [x](\t//evil.example.com/x).",
+        "Click [x]( javascript:alert(1)) now.",
+        "Click [x](  data:text/html;base64,PHNjcmlwdD4=) now.",
+        "Click [x]( <javascript:alert(1)>) now.",
+        "Click [x](<//evil.example.com/x>) now."] {
+        let bad_entries: Vec<ChangeEntry> = [ChangeEntry.new("Added", bad_text.clone())]
+        assert changelog_section("1.3.0", "2026-12-31", bad_entries) is .Err(_)
+    }
+    let ok_entries: Vec<ChangeEntry> = [
+        ChangeEntry.new("Added", "Docs at [guide]( https://example.com/guide )."),
+    ]
+    assert changelog_section("1.3.0", "2026-12-31", ok_entries) is .Ok(_)
+}
