@@ -538,3 +538,345 @@ test "negative: package version trailing comment preserved" {
     let bad = "version: \"1.2.3\" junk\n"
     assert package_version(bad) is .Err(_)
 }
+
+test "negative: sbom transitive graph is real and validated" {
+    let sbom = Sbom.new("app", "1.0.0", "2026-12-31T00:00:00Z")
+    let leaf = Component.new("leaf", "1.0.0")
+    let mid = Component.new("mid", "2.0.0")
+    mid.depends_on = ["leaf@1.0.0"]
+    let top = Component.new("top", "3.0.0")
+    top.depends_on = ["mid@2.0.0"]
+    sbom.components = [top, leaf, mid]
+    let cdx = ok_str(sbom_cyclonedx_json(sbom))
+    assert json_is_valid(cdx)
+    // Root depends only on the direct component; the chain is
+    // carried by per-component edges, not flattened onto the root.
+    assert cdx.contains("\"dependsOn\": [\"top@3.0.0\"]")
+    assert cdx.contains("\"ref\": \"top@3.0.0\"")
+    assert cdx.contains("\"dependsOn\": [\"mid@2.0.0\"]")
+    assert cdx.contains("\"dependsOn\": [\"leaf@1.0.0\"]")
+    let spdx = ok_str(sbom_spdx_json(sbom))
+    assert json_is_valid(spdx)
+    // DESCRIBES + root->top + top->mid + mid->leaf.
+    assert spdx.split("DEPENDS_ON").len() == 4
+    // Unknown ref, self-edge, duplicate edge, and cycle all fail.
+    let unknown = Sbom.new("app", "1.0.0", "2026-12-31T00:00:00Z")
+    let a = Component.new("a", "1.0.0")
+    a.depends_on = ["ghost@9.9.9"]
+    unknown.components = [a]
+    assert sbom_cyclonedx_json(unknown) is .Err(_)
+    let selfish = Sbom.new("app", "1.0.0", "2026-12-31T00:00:00Z")
+    let b = Component.new("b", "1.0.0")
+    b.depends_on = ["b@1.0.0"]
+    selfish.components = [b]
+    assert sbom_spdx_json(selfish) is .Err(_)
+    let dup_edge = Sbom.new("app", "1.0.0", "2026-12-31T00:00:00Z")
+    let c1 = Component.new("c", "1.0.0")
+    let d1 = Component.new("d", "1.0.0")
+    d1.depends_on = ["c@1.0.0", "c@1.0.0"]
+    dup_edge.components = [c1, d1]
+    assert validate_sbom(dup_edge) is .Err(_)
+    let cyclic = Sbom.new("app", "1.0.0", "2026-12-31T00:00:00Z")
+    let e1 = Component.new("e", "1.0.0")
+    e1.depends_on = ["f@1.0.0"]
+    let f1 = Component.new("f", "1.0.0")
+    f1.depends_on = ["e@1.0.0"]
+    cyclic.components = [e1, f1]
+    assert sbom_cyclonedx_json(cyclic) is .Err(_)
+    assert sbom_spdx_json(cyclic) is .Err(_)
+}
+
+test "negative: checksums stay correct at scale" {
+    // 2000 artifacts in reverse order: merge sort + merge-join
+    // verify must classify every one, and a duplicate buried at
+    // the end must still be caught.
+    let many = Vec.new<Artifact>()
+    let i: u64 = 0
+    loop {
+        if i >= 2000 { break }
+        many.push(Artifact.new("dist/file-${2000 - i}.bin", bytes_of("payload-${i}")))
+        i = i + 1
+    }
+    let manifest = ok_str(checksums_manifest(many))
+    let report = match verify_checksums(manifest, many) {
+        .Ok(v) => v,
+        .Err(msg) => { assert false; VerifyReport { ok: false, matched: Vec.new<str>(), mismatched: Vec.new<str>(), missing: Vec.new<str>(), extra: Vec.new<str>() } },
+    }
+    assert report.ok
+    assert report.matched.len() == 2000
+    many.push(Artifact.new("dist/file-1.bin", bytes_of("dupe")))
+    assert checksums_manifest(many) is .Err(_)
+    assert verify_checksums(manifest, many) is .Err(_)
+}
+
+test "negative: package version indent and trailing space" {
+    let tabbed = "Package {\n\tversion: \"1.2.3\"   \n}\n"
+    assert package_version(tabbed) is .Ok("1.2.3")
+    let bumped = ok_str(bump_package_text(tabbed, "minor"))
+    assert bumped.contains("\tversion: \"1.3.0\"")
+    assert !bumped.contains("verversion")
+    let spaced = "Package {\n        version: \"0.1.0\" // keep me\n}\n"
+    let out = ok_str(set_package_version(spaced, "0.2.0"))
+    assert out.contains("        version: \"0.2.0\" // keep me")
+}
+
+// ---------- negative tests: differential probe fixes ----------
+
+test "negative: checksum duplicate case-insensitive and shell names" {
+    let case_dup: Vec<Artifact> = [
+        Artifact.new("dist/App.tar.gz", bytes_of("1")),
+        Artifact.new("dist/app.tar.gz", bytes_of("2")),
+    ]
+    assert checksums_manifest(case_dup) is .Err(_)
+    let manifest_dup = "${sha256_hex_str("a")}  A.txt\n${sha256_hex_str("b")}  a.txt\n"
+    assert parse_checksums_manifest(manifest_dup) is .Err(_)
+    for bad in ["*evil", "dist/*evil", "a b.txt", "dist/a b.zip",
+        "a;rm.txt", "a|b.txt", "a$$b.txt", "#comment.txt", "~/.ssh/id",
+        "a?.txt", "a[b].txt", "a`b`.txt"] {
+        assert checksums_manifest([Artifact.new(bad, bytes_of("x"))]) is .Err(_)
+    }
+    // A manifest line whose name starts with * is not binary mode.
+    let star = "${sha256_hex_str("a")}  *evil\n"
+    assert parse_checksums_manifest(star) is .Err(_)
+    let spaced = "${sha256_hex_str("a")}  a b.txt\n"
+    assert parse_checksums_manifest(spaced) is .Err(_)
+    // Cross-case verify never reports ok.
+    let manifest = ok_str(checksums_manifest([Artifact.new("A.txt", bytes_of("x"))]))
+    let report = verify_checksums(manifest, [Artifact.new("a.txt", bytes_of("x"))])
+    assert report is .Ok(v) && !v.ok
+}
+
+test "negative: sbom purl must match name and version exactly" {
+    for bad_purl in ["pkg:generic/other@2.0.1", "pkg:generic/alpha@9.9.9",
+        "pkg:generic/alpha", "pkg:generic/alpha@2.0.1?arch=x64",
+        "pkg:generic/alpha@2.0.1#sub/path",
+        "pkg:generic/../alpha@2.0.1", "pkg:generic/%2e%2e/alpha@2.0.1",
+        "pkg:generic/%2E%2E%2Falpha@2.0.1",
+        "pkg:generic/al%zzpha@2.0.1", "pkg:generic/alpha@2.0.1%2f..",
+        "pkg:Generic/alpha@2.0.1", "pkg:generic//alpha@2.0.1"] {
+        let sbom = sbom_fixture()
+        let c = Component.new("alpha", "2.0.1")
+        c.purl = bad_purl.clone()
+        sbom.components = [c]
+        assert validate_sbom(sbom) is .Err(_)
+        assert sbom_cyclonedx_json(sbom) is .Err(_)
+    }
+    // Percent-encoded name that decodes to the component is fine.
+    let ok = sbom_fixture()
+    let c2 = Component.new("alpha", "2.0.1")
+    c2.purl = "pkg:generic/%61lpha@2.0.1"
+    ok.components = [c2]
+    assert validate_sbom(ok) is .Ok(_)
+    let ns = sbom_fixture()
+    let c3 = Component.new("alpha", "2.0.1")
+    c3.purl = "pkg:maven/com.example/alpha@2.0.1"
+    ns.components = [c3]
+    assert validate_sbom(ns) is .Ok(_)
+    // Case-duplicate components are one component claimed twice.
+    let dup = sbom_fixture()
+    dup.components = [Component.new("Alpha", "1.0.0"), Component.new("alpha", "1.0.0")]
+    assert validate_sbom(dup) is .Err(_)
+    let root_case = sbom_fixture()
+    root_case.components = [Component.new("APP", "1.3.0")]
+    assert validate_sbom(root_case) is .Err(_)
+    // Traversal in the component identity itself.
+    let trav = sbom_fixture()
+    trav.components = [Component.new("../evil", "1.0.0")]
+    assert validate_sbom(trav) is .Err(_)
+}
+
+test "negative: sbom supplier spoof and license with exception" {
+    for bad_supplier in ["Organization: Example Inc",
+        "Person: Admin", "Tool: builder", "NOASSERTION",
+        "Example Inc (admin@example.com)", "https://example.com",
+        "Example; rm -rf"] {
+        let sbom = sbom_fixture()
+        let c = Component.new("alpha", "2.0.1")
+        c.supplier = bad_supplier.clone()
+        sbom.components = [c]
+        assert validate_sbom(sbom) is .Err(_)
+    }
+    for bad_license in ["MIT WITH FooException", "MIT WITH MIT",
+        "GPL-2.0-only WITH Classpath-exception-9.9",
+        "(MIT OR Apache-2.0) WITH Classpath-exception-2.0",
+        "MIT WITH Classpath-exception-2.0 WITH LLVM-exception",
+        "MIT WITH Classpath-exception-2.0+"] {
+        let sbom = sbom_fixture()
+        let c = Component.new("alpha", "2.0.1")
+        c.license = bad_license.clone()
+        sbom.components = [c]
+        assert validate_sbom(sbom) is .Err(_)
+    }
+    let ok = sbom_fixture()
+    let c2 = Component.new("alpha", "2.0.1")
+    c2.license = "GPL-2.0-only WITH Classpath-exception-2.0"
+    c2.supplier = "Example, Inc."
+    ok.components = [c2]
+    assert validate_sbom(ok) is .Ok(_)
+    assert ok_str(sbom_spdx_json(ok)).contains("Organization: Example, Inc.")
+}
+
+test "negative: spdx namespace canonical order and supplier hashed" {
+    let a = Sbom.new("app", "1.0.0", "2026-01-01T00:00:00Z")
+    let x = Component.new("x", "1.0.0")
+    x.supplier = "Example Inc"
+    let y = Component.new("y", "2.0.0")
+    a.components = [x, y]
+    let b = Sbom.new("app", "1.0.0", "2026-01-01T00:00:00Z")
+    let x2 = Component.new("x", "1.0.0")
+    x2.supplier = "Example Inc"
+    let y2 = Component.new("y", "2.0.0")
+    b.components = [y2, x2]
+    // Same SBOM, different input order: identical documents.
+    assert ok_str(sbom_spdx_json(a)) == ok_str(sbom_spdx_json(b))
+    // Supplier is part of the content address.
+    let c = Sbom.new("app", "1.0.0", "2026-01-01T00:00:00Z")
+    let x3 = Component.new("x", "1.0.0")
+    x3.supplier = "Other Inc"
+    let y3 = Component.new("y", "2.0.0")
+    c.components = [x3, y3]
+    assert ok_str(sbom_spdx_json(a)) != ok_str(sbom_spdx_json(c))
+    // Kind is part of the content address too.
+    let d = Sbom.new("app", "1.0.0", "2026-01-01T00:00:00Z")
+    let x4 = Component.new("x", "1.0.0")
+    x4.supplier = "Example Inc"
+    x4.kind = "framework"
+    let y4 = Component.new("y", "2.0.0")
+    d.components = [x4, y4]
+    assert ok_str(sbom_spdx_json(a)) != ok_str(sbom_spdx_json(d))
+}
+
+test "negative: provenance uri userinfo token and builder scheme" {
+    for bad_builder in ["javascript:alert(1)", "JaVaScRiPt:alert(1)",
+        "data:text/html;base64,PHNjcmlwdD4=",
+        "https://token@builder.example.com/v1",
+        "https://user:pass@builder.example.com/v1",
+        "https://builder.example.com/v1?token=abc",
+        "https://builder.example.com/v1#access_token=abc",
+        "http://builder.example.com/v1",
+        "file:///etc/passwd"] {
+        let p = provenance_fixture()
+        p.builder_id = bad_builder.clone()
+        assert validate_provenance(p) is .Err(_)
+        assert provenance_statement_json(p) is .Err(_)
+    }
+    let bad_type = provenance_fixture()
+    bad_type.build_type = "javascript:build"
+    assert validate_provenance(bad_type) is .Err(_)
+    let bad_source = provenance_fixture()
+    bad_source.source_uri = "https://ghp_1234567890abcdefghij@github.com/example/app"
+    assert validate_provenance(bad_source) is .Err(_)
+    let bad_source2 = provenance_fixture()
+    bad_source2.source_uri = "git+https://github.com/example/app?access_token=abc"
+    assert validate_provenance(bad_source2) is .Err(_)
+    let bad_material = provenance_fixture()
+    bad_material.materials = [
+        Material.new("https://example.com/tool.tar.gz?signature=abc", sha256_hex_str("t")),
+    ]
+    assert validate_provenance(bad_material) is .Err(_)
+    // Token parameters never render into the statement.
+    let param = provenance_fixture()
+    param.parameters = [NameValue.new("token", "abc123")]
+    assert validate_provenance(param) is .Err(_)
+    let param2 = provenance_fixture()
+    param2.parameters = [NameValue.new("channel", "AKIAIOSFODNN7EXAMPLE")]
+    assert provenance_statement_json(param2) is .Err(_)
+    let param3 = provenance_fixture()
+    param3.parameters = [NameValue.new("api_token", "x")]
+    assert validate_provenance(param3) is .Err(_)
+    let dup_case = provenance_fixture()
+    dup_case.parameters = [NameValue.new("Target", "a"), NameValue.new("target", "b")]
+    assert validate_provenance(dup_case) is .Err(_)
+    // The fixture itself (git+https source, plain parameters) passes.
+    assert validate_provenance(provenance_fixture()) is .Ok(_)
+}
+
+test "negative: changelog fence order unreleased draft and links" {
+    let entries: Vec<ChangeEntry> = [ChangeEntry.new("Added", "New thing.")]
+    // A release heading inside a code fence is an example, not a
+    // release: it neither blocks nor reorders insertion.
+    let fenced = "# Changelog\n\n## [Unreleased]\n\n## [1.2.0] - 2026-12-01\n\nExample:\n\n```markdown\n## [9.9.9] - 2027-01-01\n## [1.3.0] - 2027-01-02\n```\n\n- First.\n"
+    assert changelog_versions(fenced).len() == 1
+    let updated = ok_str(changelog_insert(fenced, "1.3.0", "2026-12-31", entries))
+    assert changelog_versions(updated).len() == 2
+    // Out-of-order existing versions are refused.
+    let disordered = "# Changelog\n\n## [Unreleased]\n\n## [1.2.0] - 2026-12-01\n\n## [1.3.0] - 2026-12-02\n"
+    assert changelog_insert(disordered, "1.4.0", "2026-12-31", entries) is .Err(_)
+    // Inserting an older version than the latest is a downgrade.
+    let current = "# Changelog\n\n## [Unreleased]\n\n## [1.3.0] - 2026-12-01\n"
+    assert changelog_insert(current, "1.2.9", "2026-12-31", entries) is .Err(_)
+    assert changelog_insert(current, "1.3.0-alpha.1", "2026-12-31", entries) is .Err(_)
+    // Unreleased draft bullets must be in the release entries.
+    let draft = "# Changelog\n\n## [Unreleased]\n\n### Added\n\n- Draft thing.\n\n## [1.2.0] - 2026-12-01\n"
+    assert changelog_insert(draft, "1.3.0", "2026-12-31", entries) is .Err(_)
+    let draft_entries: Vec<ChangeEntry> = [ChangeEntry.new("Added", "Draft thing.")]
+    assert changelog_insert(draft, "1.3.0", "2026-12-31", draft_entries) is .Ok(_)
+    // Free-form draft prose is never silently deleted.
+    let prose = "# Changelog\n\n## [Unreleased]\n\nRemember to mention the migration.\n\n## [1.2.0] - 2026-12-01\n"
+    assert changelog_insert(prose, "1.3.0", "2026-12-31", entries) is .Err(_)
+    // Two Unreleased sections are refused.
+    let twice = "# Changelog\n\n## [Unreleased]\n\n## [Unreleased]\n\n## [1.2.0] - 2026-12-01\n"
+    assert changelog_insert(twice, "1.3.0", "2026-12-31", entries) is .Err(_)
+    // HTML and javascript: links in entries are refused.
+    for bad_text in ["Click [here](javascript:alert(1)) now.",
+        "See [x](data:text/html;base64,PHNjcmlwdD4=).",
+        "<script>alert(1)</script> shipped.",
+        "Fixed <img src=x onerror=alert(1)> rendering.",
+        "Mirror at [x](//evil.example.com/x)."] {
+        let bad_entries: Vec<ChangeEntry> = [ChangeEntry.new("Added", bad_text.clone())]
+        assert changelog_section("1.3.0", "2026-12-31", bad_entries) is .Err(_)
+    }
+    let ok_entries: Vec<ChangeEntry> = [
+        ChangeEntry.new("Added", "Docs at [guide](https://example.com/guide) and [local](#added)."),
+    ]
+    assert changelog_section("1.3.0", "2026-12-31", ok_entries) is .Ok(_)
+}
+
+test "negative: semver prerelease bump overflow never downgrades" {
+    assert bump_version("1.0.0-alpha.99999999999999999999999999", "prerelease")
+        is .Ok("1.0.0-alpha.100000000000000000000000000")
+    assert bump_version("1.0.0-999999999999999999999999999999", "prerelease")
+        is .Ok("1.0.0-1000000000000000000000000000000")
+    assert bump_version_with_label("1.0.0-rc.18446744073709551615", "prerelease", "rc")
+        is .Ok("1.0.0-rc.18446744073709551616")
+    assert bump_version("1.0.0-alpha.129", "prerelease") is .Ok("1.0.0-alpha.130")
+    assert bump_version("1.0.0-alpha.199", "prerelease") is .Ok("1.0.0-alpha.200")
+    let bumped = ok_str(bump_version("1.0.0-alpha.99999999999999999999999999", "prerelease"))
+    assert compare_semver(bumped, "1.0.0-alpha.99999999999999999999999999") is .Ok(1)
+}
+
+test "negative: package version inside string comment and nested block" {
+    // A version line inside a multiline string literal is data,
+    // not the package version.
+    let in_string = "Package {\n    name: \"demo\"\n    description: \"line one\n    version: \\\"9.9.9\\\"\n    line three\"\n    version: \"1.2.3\"\n}\n"
+    assert package_version(in_string) is .Ok("1.2.3")
+    let bumped = ok_str(bump_package_text(in_string, "patch"))
+    assert bumped.contains("version: \\\"9.9.9\\\"")
+    assert package_version(bumped) is .Ok("1.2.4")
+    // Block and line comments do not declare a version.
+    let in_comment = "Package {\n    name: \"demo\"\n    /*\n    version: \"9.9.9\"\n    */\n    // version: \"8.8.8\"\n    version: \"1.2.3\"\n}\n"
+    assert package_version(in_comment) is .Ok("1.2.3")
+    // A nested Dep version is not the package version.
+    let nested = "Package {\n    name: \"demo\"\n    version: \"1.2.3\"\n    deps: [\n        Dep {\n            name: \"lib\"\n            version: \"9.9.9\"\n        }\n    ]\n}\n"
+    assert package_version(nested) is .Ok("1.2.3")
+    let bumped2 = ok_str(bump_package_text(nested, "minor"))
+    assert bumped2.contains("version: \"9.9.9\"")
+    assert package_version(bumped2) is .Ok("1.3.0")
+    // Raw strings hide their contents too.
+    let raw = "Package {\n    name: \"demo\"\n    notes: r#\"\n    version: \"9.9.9\"\n    \"#\n    version: \"1.2.3\"\n}\n"
+    assert package_version(raw) is .Ok("1.2.3")
+    // Unterminated string or unbalanced braces fail closed.
+    assert package_version("Package {\n    version: \"1.2.3\"\n") is .Err(_)
+    assert package_version("Package {\n    name: \"demo\n    version: \"1.2.3\"\n}\n") is .Err(_)
+}
+
+test "negative: dsse payload type is pinned to in-toto" {
+    let good = base64_encode(bytes_of("signature-bytes-signature-bytes-signature-bytes-signature-bytes!"))
+    for bad_type in ["text/html", "application/json",
+        "application/vnd.in-toto+json; charset=utf-8",
+        "APPLICATION/VND.IN-TOTO+JSON", "javascript:alert(1)"] {
+        assert dsse_envelope_json(bytes_of("{}"), bad_type.clone(), [DsseSignature.new("k", good)]) is .Err(_)
+    }
+    assert dsse_envelope_json(bytes_of("{}"), DSSE_PAYLOAD_TYPE, [DsseSignature.new("k", good)]) is .Ok(_)
+    assert dsse_envelope_json(bytes_of("{}"), "", [DsseSignature.new("k", good)]) is .Ok(_)
+}

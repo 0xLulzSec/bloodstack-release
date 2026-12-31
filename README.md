@@ -26,12 +26,17 @@ timestamps are errors, never silently repaired.
   actually present, reporting matched / mismatched / missing /
   extra by name.
 - **SBOM generation.** One component list (name, version, CycloneDX
-  type, purl, SPDX license expression, supplier, SHA-256) renders
-  as **CycloneDX 1.5 JSON** (`sbom_cyclonedx_json`, with bom-refs,
-  hashes, licenses, and a root `dependsOn` edge) or **SPDX 2.3
-  JSON** (`sbom_spdx_json`, packages with purl externalRefs,
-  SHA256 checksums, `licenseConcluded`, and DESCRIBES / DEPENDS_ON
-  relationships).
+  type, purl, SPDX license expression, supplier, SHA-256, and
+  `depends_on` refs naming other components) renders as
+  **CycloneDX 1.5 JSON** (`sbom_cyclonedx_json`, with bom-refs,
+  hashes, licenses, a root `dependsOn` edge to the direct
+  components, and a per-component `dependsOn` entry carrying the
+  transitive graph) or **SPDX 2.3 JSON** (`sbom_spdx_json`,
+  packages with purl externalRefs, SHA256 checksums,
+  `licenseConcluded`, and DESCRIBES / DEPENDS_ON relationships for
+  both the root and each component edge). Unknown `depends_on`
+  refs, self-edges, duplicate edges, and dependency cycles are
+  validation errors.
 - **SLSA provenance.** `provenance_statement_json` emits an in-toto
   Statement v1 with a SLSA Provenance v1 predicate: subjects with
   SHA-256 digests, `buildDefinition` (build type, sorted external
@@ -58,13 +63,21 @@ timestamps are errors, never silently repaired.
 
 ## Install
 
+This package is a library (no `entry`, `caps: []`); the demo program
+lives in `examples/`. It is **not tagged or published yet** — the
+local release gate is prepared (see [RELEASE-GATE.md](RELEASE-GATE.md))
+and the publish path after final approval is git tag → bloodbank →
+blood.supply. Once the `v0.1.0` tag exists, install with:
+
 ```bash
 blood pkg add github:0xLulzSec/bloodstack-release@v0.1.0 --name bloodstack_release
 ```
 
-Or vendor the package and add it as a path dependency in
-`package.blood`. No capabilities are required by the library
-itself; the demo entry point uses `Stdio`.
+Or vendor the package inside your checkout as a workspace member and
+add it as a path dependency in `package.blood` (path dependencies
+outside the checkout are refused by the toolchain). No capabilities
+are required by the library itself; the demo entry point uses
+`Stdio`.
 
 ## Usage
 
@@ -84,10 +97,12 @@ pub fn release_notes() -> Result<str, str> {
 }
 ```
 
-See `main.blood` for a complete miniature release pipeline —
-checksums, verification, both SBOM formats, a provenance statement
-in a DSSE envelope, a commit-derived version bump, and a changelog
-insertion — and run it with `blood run`.
+See `examples/main.blood` for a complete miniature release
+pipeline — checksums, verification, both SBOM formats, a provenance
+statement in a DSSE envelope, a commit-derived version bump, and a
+changelog insertion — and run it with `cd examples && blood run`.
+The example envelope carries a clearly-labelled demo signature, not
+a real one.
 
 ## Conventions and limits
 
@@ -103,15 +118,62 @@ insertion — and run it with `blood run`.
 - The package does not sign or verify signatures, fetch dependency
   metadata, or walk a filesystem. It formats and validates what
   the caller gives it; key management and artifact collection are
-  the caller's responsibility.
+  the caller's responsibility. Envelope packaging does refuse empty
+  or duplicate key ids and implausibly short signatures, and
+  `validate_provenance_release` requires digest-pinned source and
+  materials for release-mode provenance.
 - Unaudited. Review before relying on it for release integrity.
+
+## Fail-closed input rules (breaking)
+
+Inputs that used to slip through are now refused:
+
+- Checksum artifact names contain no spaces or shell/glob
+  characters (`*evil`, `a b.txt`, `a;b.txt`), and duplicate
+  names are detected case-insensitively (`A.txt` vs `a.txt`).
+- SBOM purls must match the component name and version exactly
+  (`pkg:generic/alpha@2.0.1` for alpha 2.0.1); percent-escapes
+  must be valid and must not encode separators or traversal
+  (`%zz`, `%2e%2e`); purl qualifiers (`?...`) and subpaths
+  (`#...`) are not supported. Component duplicates and root
+  collisions are case-insensitive. Suppliers are plain
+  organization names — no `Organization:`/`Person:` prefixes,
+  emails, or URLs; the SPDX renderer adds the prefix. License
+  `WITH` takes only a known SPDX exception id after a simple
+  license id.
+- The default SPDX document namespace is a content address over
+  canonically ordered components and every component field
+  (including supplier and kind), so reordering components does
+  not change it and changing any field does.
+- Provenance URIs use a scheme allowlist (`https`, `http`,
+  `git+https`, `git+ssh`, `urn`, `pkg`); `javascript:` and
+  friends, URL userinfo, and sensitive query parameters
+  (`?token=...`) are refused. Builder and build-type ids must
+  be query-free `https` URIs. Secret-looking external
+  parameters (by name or credential-shaped value) never render
+  into the statement.
+- Changelog insertion ignores headings inside code fences,
+  requires existing versions in descending order and the new
+  version newer than the latest release, and refuses Unreleased
+  draft content that is not among the release entries instead
+  of deleting or splicing it. Entries refuse raw HTML and
+  `javascript:`/`data:` links.
+- Prerelease bumping increments numeric identifiers of any
+  magnitude exactly (no overflow downgrade).
+- `package_version` / `set_package_version` ignore `version:`
+  lines inside string literals, comments, and nested blocks
+  (such as a `Dep { ... }`); only the top-level `Package`
+  version counts. Unterminated strings/comments, string
+  interpolation, and unbalanced braces are errors.
+- DSSE envelopes accept only the
+  `application/vnd.in-toto+json` payload type.
 
 ## Development
 
 ```bash
-blood test    # 24 tests
+blood test --release    # 44 tests
 cd examples && blood run     # miniature release pipeline demo
-blood lint
+scripts/release-gate.sh --with-tests
 ```
 
 Tested with Blood toolchain 0.0.28. The demo manifest was verified

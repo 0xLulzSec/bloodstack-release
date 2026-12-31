@@ -34,7 +34,10 @@ pub fn main() needs { std.sys.Stdio } fails { std.sys.IoError } {
     lib.license = "MIT"
     lib.supplier = "Example Inc"
     lib.sha256 = sha256_hex_str("libfoo artifact")
-    sbom.components = [lib]
+    let leaf = Component.new("libleaf", "0.4.0")
+    leaf.license = "MIT"
+    lib.depends_on = ["libleaf@0.4.0"]
+    sbom.components = [lib, leaf]
     match validate_sbom(sbom) {
         .Ok(_) => {},
         .Err(m) => std.sys.Stdio.write_out("sbom invalid: ${m}\n")?,
@@ -83,7 +86,7 @@ pub fn main() needs { std.sys.Stdio } fails { std.sys.IoError } {
     }
     let demo_sig = DsseSignature.new(
         "demo-key",
-        base64_encode(bytes_of("demo-signature-not-a-real-signature")),
+        base64_encode(bytes_of("demo-signature-not-a-real-signature-demo-signature-not-real!!")),
     )
     match provenance_envelope_json(provenance, [demo_sig]) {
         .Ok(v) => std.sys.Stdio.write_out("DSSE envelope (demo signature):\n${v}\n")?,

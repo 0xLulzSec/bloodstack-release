@@ -52,6 +52,114 @@ priv fn has_control(s: str) -> bool {
     false
 }
 
+priv fn ascii_lower(s: str) -> str {
+    let buf = std.bytes.Bytes.new()
+    let i: u64 = 0
+    loop {
+        if i >= s.len() { break }
+        let b = s.byte(i)
+        if b >= 65 && b <= 90 { buf.push_byte(b + 32) }
+        else { buf.push_byte(b) }
+        i = i + 1
+    }
+    buf.to_str() ?? s.clone()
+}
+
+priv fn ascii_upper(s: str) -> str {
+    let buf = std.bytes.Bytes.new()
+    let i: u64 = 0
+    loop {
+        if i >= s.len() { break }
+        let b = s.byte(i)
+        if b >= 97 && b <= 122 { buf.push_byte(b - 32) }
+        else { buf.push_byte(b) }
+        i = i + 1
+    }
+    buf.to_str() ?? s.clone()
+}
+
+// A credential-shaped literal, wherever it is smuggled: an AWS
+// access key id (AKIA/ASIA + 16), a known token prefix, a private
+// key header, a Bearer token, or a JWT. Provenance parameters and
+// URIs carrying one of these are publishing a secret.
+priv fn looks_like_credential_value(v: str) -> bool {
+    if v.contains("-----BEGIN") && v.contains("PRIVATE KEY") {
+        return true
+    }
+    for prefix in ["ghp_", "gho_", "ghu_", "ghs_", "ghr_",
+        "github_pat_", "glpat-", "xoxb-", "xoxp-", "xoxa-", "xoxr-",
+        "xoxs-", "sk_live_", "rk_live_"] {
+        if v.contains(prefix) { return true }
+    }
+    if ascii_lower(v).contains("bearer ") && v.len() >= 17 {
+        return true
+    }
+    if v.starts_with("eyJ") && v.contains(".") { return true }
+    let i: u64 = 0
+    loop {
+        if i + 20 > v.len() { break }
+        let head = v[i..i + 4]
+        if head == "AKIA" || head == "ASIA" {
+            let ok = true
+            let j: u64 = 4
+            loop {
+                if j >= 20 { break }
+                let b = v.byte(i + j)
+                if !(b >= 65 && b <= 90) && !is_digit(b) { ok = false }
+                j = j + 1
+            }
+            if ok { return true }
+        }
+        i = i + 1
+    }
+    false
+}
+
+// Any URL userinfo (scheme://user[:pass]@host) in a literal value
+// is a credential, whatever the field is called.
+priv fn value_has_url_credentials(v: str) -> bool {
+    let at = (try v.find("://")).ok()
+    if at is .None { return false }
+    let rest = v[(at ?? 0) + 3..v.len()].clone()
+    let end = rest.len()
+    for sep in ["/", "?", "#"] {
+        let cut = (try rest.find(sep)).ok() ?? rest.len()
+        if cut < end { end = cut }
+    }
+    rest[0..end].contains("@")
+}
+
+priv fn secret_value_error(v: str) -> bool {
+    looks_like_credential_value(v) || value_has_url_credentials(v)
+}
+
+// Secret-looking field names, token-aware across _, -, and .:
+// token, api_token, signing_key, db_pwd are secrets; author and
+// monkey are not. A *_public_key name is exempt from the bare
+// KEY token.
+priv fn looks_secret_name(name: str) -> bool {
+    let upper = ascii_upper(name)
+    if upper.contains("PASSWORD") || upper.contains("PASSWD")
+        || upper.contains("SECRET") || upper.contains("TOKEN")
+        || upper.contains("API_KEY") || upper.contains("APIKEY")
+        || upper.contains("PRIVATE_KEY") || upper.contains("ACCESS_KEY")
+        || upper.contains("SIGNING_KEY") || upper.contains("ENCRYPTION")
+        || upper.contains("CREDENTIAL") {
+        return true
+    }
+    let normalized = upper.replace("-", "_").replace(".", "_")
+    for token in normalized.split("_") {
+        if token == "PWD" || token == "PASS" || token == "AUTH"
+            || token == "DSN" || token == "PRIVATE" {
+            return true
+        }
+        if token == "KEY" && !upper.contains("PUBLIC") {
+            return true
+        }
+    }
+    false
+}
+
 // Bytewise lexicographic comparison: -1, 0, or 1.
 priv fn str_compare(a: str, b: str) -> i64 {
     let n = if a.len() < b.len() { a.len() } else { b.len() }
@@ -71,21 +179,35 @@ priv fn str_compare(a: str, b: str) -> i64 {
 
 priv fn sort_strs(items: Vec<str>) -> Vec<str> {
     let out = items.clone()
+    out.sort()
+    out
+}
+
+// Binary search over a sort_strs-sorted list.
+priv fn contains_sorted(sorted: Vec<str>, wanted: str) -> bool {
+    let lo: u64 = 0
+    let hi = sorted.len()
+    loop {
+        if lo >= hi { break }
+        let mid = lo + (hi - lo) / 2
+        let c = str_compare(sorted[mid], wanted)
+        if c == 0 { return true }
+        if c < 0 { lo = mid + 1 } else { hi = mid }
+    }
+    false
+}
+
+// First duplicate in a list, or "" — sort + adjacent scan,
+// O(n log n) instead of the old pairwise O(n^2) checks.
+priv fn first_duplicate(items: Vec<str>) -> str {
+    let sorted = sort_strs(items)
     let i: u64 = 1
     loop {
-        if i >= out.len() { break }
-        let j = i
-        loop {
-            if j == 0 { break }
-            if str_compare(out[j], out[j - 1]) >= 0 { break }
-            let tmp = out[j].clone()
-            out[j] = out[j - 1].clone()
-            out[j - 1] = tmp
-            j = j - 1
-        }
+        if i >= sorted.len() { break }
+        if sorted[i] == sorted[i - 1] { return sorted[i].clone() }
         i = i + 1
     }
-    out
+    ""
 }
 
 priv fn hex_lower(n: u8) -> u8 {
@@ -214,29 +336,128 @@ priv fn timestamp_error(ts: str) -> str {
     ""
 }
 
-// A URI with a scheme and no spaces or controls. Accepts
-// scheme://... forms plus urn: and pkg: identifiers.
+// A URI safe to publish in a release document. Scheme allowlist
+// only (https, http, git+https, git+ssh, urn, pkg): javascript:,
+// data:, file: and friends are refused, in any case. No userinfo
+// (https://token@host, https://user:pass@host) except the bare
+// "git" user of git+ssh, no credential-shaped literal anywhere,
+// and no sensitive query/fragment parameter (token, api_key,
+// secret, signature, ...). The host must be a real hostname or
+// bracketed IPv6 literal with an optional numeric port.
+priv fn uri_query_error(query: str) -> str {
+    for pair in query.replace(";", "&").split("&") {
+        if pair.is_empty() { continue }
+        let key = ascii_lower(pair.split("=")[0])
+        if key == "key" || key == "sig" || key.contains("token")
+            || key.contains("secret") || key.contains("password")
+            || key.contains("passwd") || key.contains("api_key")
+            || key.contains("apikey") || key.contains("auth")
+            || key.contains("signature") || key.contains("credential")
+            || key.contains("session") || key.contains("private") {
+            return "uri carries a sensitive query parameter: ${key}"
+        }
+    }
+    ""
+}
+
 priv fn uri_error(uri: str) -> str {
     if uri.is_empty() || uri.len() > 2048 { return "uri is empty or too long" }
-    if uri.contains(" ") || has_control(uri) {
+    if uri.contains(" ") || has_control(uri) || uri.contains("\\")
+        || uri.contains("\"") || uri.contains("<") || uri.contains(">")
+        || uri.contains("`") {
         return "uri contains space or control"
     }
-    if uri.starts_with("urn:") || uri.starts_with("pkg:") {
-        if uri.len() <= 4 { return "uri is malformed: ${uri}" }
+    if looks_like_credential_value(uri) {
+        return "uri carries a credential-shaped literal"
+    }
+    let colon = (try uri.find(":")).ok()
+    if colon is .None { return "uri has no scheme: ${uri}" }
+    let at = colon ?? 0
+    if at == 0 { return "uri is malformed: ${uri}" }
+    let scheme = ascii_lower(uri[0..at].clone())
+    if scheme != "https" && scheme != "http" && scheme != "git+https"
+        && scheme != "git+ssh" && scheme != "urn" && scheme != "pkg" {
+        return "uri scheme is not allowed: ${scheme}"
+    }
+    // Sensitive query/fragment parameters, whatever the scheme.
+    let q = (try uri.find("?")).ok()
+    if q is .Some(qat) {
+        let query = uri[qat + 1..uri.len()].clone().split("#")[0].clone()
+        let e = uri_query_error(query)
+        if !e.is_empty() { return e }
+    }
+    let frag = (try uri.find("#")).ok()
+    if frag is .Some(fat) {
+        let fragment = uri[fat + 1..uri.len()].clone()
+        if fragment.contains("=") {
+            let e = uri_query_error(fragment)
+            if !e.is_empty() { return e }
+        }
+    }
+    if scheme == "urn" || scheme == "pkg" {
+        if uri.len() <= at + 1 { return "uri is malformed: ${uri}" }
         return ""
     }
-    let sep = (try uri.find("://")).ok()
-    if sep is .None { return "uri has no scheme: ${uri}" }
-    let at = sep ?? 0
-    if at == 0 || at + 3 >= uri.len() { return "uri is malformed: ${uri}" }
-    let i: u64 = 0
-    loop {
-        if i >= at { break }
-        let b = uri.byte(i)
-        let ok = (b >= 97 && b <= 122) || (b >= 65 && b <= 90)
-            || (i > 0 && (is_digit(b) || b == 43 || b == 45 || b == 46))
-        if !ok { return "uri scheme is malformed: ${uri}" }
-        i = i + 1
+    if !uri[at..uri.len()].starts_with("://") {
+        return "uri is malformed: ${uri}"
+    }
+    let rest = uri[at + 3..uri.len()].clone()
+    if rest.is_empty() { return "uri is malformed: ${uri}" }
+    let authority = rest.split("/")[0].split("?")[0].split("#")[0].clone()
+    if authority.is_empty() { return "uri has no host: ${uri}" }
+    let hostport = authority.clone()
+    if authority.contains("@") {
+        let parts = authority.split("@")
+        let userinfo = parts[0].clone()
+        if scheme != "git+ssh" || userinfo != "git" || parts.len() != 2 {
+            return "uri carries userinfo credentials: ${uri}"
+        }
+        hostport = parts[1].clone()
+    }
+    if hostport.starts_with("[") {
+        let close = (try hostport.find("]")).ok()
+        if close is .None { return "uri host is malformed: ${uri}" }
+        let cat = close ?? 0
+        if cat <= 1 { return "uri host is malformed: ${uri}" }
+        let tail = hostport[cat + 1..hostport.len()].clone()
+        if !tail.is_empty() {
+            if !tail.starts_with(":") || tail.len() == 1 {
+                return "uri host is malformed: ${uri}"
+            }
+            let port = (try std.num.parse_u64(tail[1..tail.len()].clone())).ok()
+            if port is .None || (port ?? 0) == 0 || (port ?? 0) > 65535 {
+                return "uri port is malformed: ${uri}"
+            }
+        }
+        return ""
+    }
+    let host_parts = hostport.split(":")
+    if host_parts.len() > 2 { return "uri host is malformed: ${uri}" }
+    if host_parts.len() == 2 {
+        let port = (try std.num.parse_u64(host_parts[1].clone())).ok()
+        if port is .None || (port ?? 0) == 0 || (port ?? 0) > 65535 {
+            return "uri port is malformed: ${uri}"
+        }
+    }
+    let host = host_parts[0].clone()
+    if host.is_empty() || host.starts_with(".") || host.ends_with(".")
+        || host.contains("..") || host.contains("_") {
+        return "uri host is malformed: ${uri}"
+    }
+    for label in host.split(".") {
+        if label.is_empty() || label.starts_with("-")
+            || label.ends_with("-") {
+            return "uri host is malformed: ${uri}"
+        }
+        let i: u64 = 0
+        loop {
+            if i >= label.len() { break }
+            let b = label.byte(i)
+            let ok = (b >= 97 && b <= 122) || (b >= 65 && b <= 90)
+                || is_digit(b) || b == 45
+            if !ok { return "uri host is malformed: ${uri}" }
+            i = i + 1
+        }
     }
     ""
 }
@@ -273,6 +494,18 @@ priv fn artifact_name_error(name: str) -> str {
     }
     if has_control(name) { return "artifact name contains control: ${name}" }
     if name.contains("\\") { return "artifact name contains backslash: ${name}" }
+    // Shell/glob metacharacters and spaces make a manifest line
+    // ambiguous ("hash  *evil" reads as binary mode, a space
+    // splits the name in shell consumers): refuse them outright.
+    for bad in [" ", "*", "?", "[", "]", "{", "}", "$", "`", ";",
+        "|", "&", "<", ">", "(", ")", "'", "\""] {
+        if name.contains(bad) {
+            return "artifact name contains shell/glob character: ${name}"
+        }
+    }
+    if name.starts_with("#") || name.starts_with("~") {
+        return "artifact name is not a clean relative path: ${name}"
+    }
     if name.starts_with("/") || name.starts_with("-") || name.starts_with(" ")
         || name.ends_with("/") || name.ends_with(" ") {
         return "artifact name is not a clean relative path: ${name}"
@@ -305,22 +538,42 @@ priv fn clone_entry(e: ChecksumEntry) -> ChecksumEntry {
     ChecksumEntry { name: e.name.clone(), sha256: e.sha256.clone(), size: e.size }
 }
 
-priv fn sort_entries(entries: Vec<ChecksumEntry>) -> Vec<ChecksumEntry> {
-    let out = Vec.new<ChecksumEntry>()
-    for e in entries { out.push(clone_entry(e)) }
-    let i: u64 = 1
+priv fn sort_entries(items: Vec<ChecksumEntry>) -> Vec<ChecksumEntry> {
+    if items.len() < 2 {
+        let out = Vec.new<ChecksumEntry>()
+        for item in items { out.push(clone_entry(item)) }
+        return out
+    }
+    let mid = items.len() / 2
+    let left_in = Vec.new<ChecksumEntry>()
+    let right_in = Vec.new<ChecksumEntry>()
+    let i: u64 = 0
     loop {
-        if i >= out.len() { break }
-        let j = i
-        loop {
-            if j == 0 { break }
-            if str_compare(out[j].name, out[j - 1].name) >= 0 { break }
-            let tmp = clone_entry(out[j])
-            out[j] = clone_entry(out[j - 1])
-            out[j - 1] = tmp
-            j = j - 1
-        }
+        if i >= items.len() { break }
+        if i < mid { left_in.push(clone_entry(items[i])) }
+        else { right_in.push(clone_entry(items[i])) }
         i = i + 1
+    }
+    let left = sort_entries(left_in)
+    let right = sort_entries(right_in)
+    let out = Vec.new<ChecksumEntry>()
+    let a: u64 = 0
+    let b: u64 = 0
+    loop {
+        if a >= left.len() || b >= right.len() { break }
+        if str_compare(left[a].name, right[b].name) <= 0 {
+            out.push(clone_entry(left[a])); a = a + 1
+        } else {
+            out.push(clone_entry(right[b])); b = b + 1
+        }
+    }
+    loop {
+        if a >= left.len() { break }
+        out.push(clone_entry(left[a])); a = a + 1
+    }
+    loop {
+        if b >= right.len() { break }
+        out.push(clone_entry(right[b])); b = b + 1
     }
     out
 }
@@ -328,24 +581,20 @@ priv fn sort_entries(entries: Vec<ChecksumEntry>) -> Vec<ChecksumEntry> {
 priv fn entries_error(entries: Vec<ChecksumEntry>) -> str {
     if entries.is_empty() { return "at least one artifact is required" }
     if entries.len() > 10000 { return "too many artifacts" }
-    let i: u64 = 0
-    loop {
-        if i >= entries.len() { break }
-        let e = artifact_name_error(entries[i].name)
+    let names = Vec.new<str>()
+    for entry in entries {
+        let e = artifact_name_error(entry.name)
         if !e.is_empty() { return e }
-        if !is_sha256_hex(entries[i].sha256) {
-            return "sha256 digest is malformed for ${entries[i].name}"
+        if !is_sha256_hex(entry.sha256) {
+            return "sha256 digest is malformed for ${entry.name}"
         }
-        let j = i + 1
-        loop {
-            if j >= entries.len() { break }
-            if entries[j].name == entries[i].name {
-                return "duplicate artifact name: ${entries[i].name}"
-            }
-            j = j + 1
-        }
-        i = i + 1
+        // Case-insensitive: A.txt and a.txt are one file on
+        // case-insensitive filesystems and two manifest lines
+        // claiming different digests for it.
+        names.push(ascii_lower(entry.name))
     }
+    let dup = first_duplicate(names)
+    if !dup.is_empty() { return "duplicate artifact name: ${dup}" }
     ""
 }
 
@@ -461,42 +710,41 @@ pub fn verify_checksums(manifest_text: str, artifacts: Vec<Artifact>) -> Result<
         }
     }
     if actual.len() > 10000 { return .Err("too many artifacts") }
-    let i: u64 = 0
-    loop {
-        if i >= actual.len() { break }
-        let j = i + 1
-        loop {
-            if j >= actual.len() { break }
-            if actual[j].name == actual[i].name {
-                return .Err("duplicate artifact name: ${actual[i].name}")
-            }
-            j = j + 1
-        }
-        i = i + 1
+    if !actual.is_empty() {
+        let e = entries_error(actual)
+        if !e.is_empty() { return .Err(e) }
     }
+    let actual_sorted = sort_entries(actual)
     let matched = Vec.new<str>()
     let mismatched = Vec.new<str>()
     let missing = Vec.new<str>()
     let extra = Vec.new<str>()
-    for want in expected {
-        let found = ""
-        for got in actual {
-            if got.name == want.name { found = got.sha256.clone() }
-        }
-        if found.is_empty() {
-            missing.push(want.name.clone())
-        } else if found == want.sha256 {
-            matched.push(want.name.clone())
+    // Both lists are name-sorted: one merge pass, O(n log n) total.
+    let i: u64 = 0
+    let j: u64 = 0
+    loop {
+        if i >= expected.len() || j >= actual_sorted.len() { break }
+        let c = str_compare(expected[i].name, actual_sorted[j].name)
+        if c == 0 {
+            if expected[i].sha256 == actual_sorted[j].sha256 {
+                matched.push(expected[i].name.clone())
+            } else {
+                mismatched.push(expected[i].name.clone())
+            }
+            i = i + 1; j = j + 1
+        } else if c < 0 {
+            missing.push(expected[i].name.clone()); i = i + 1
         } else {
-            mismatched.push(want.name.clone())
+            extra.push(actual_sorted[j].name.clone()); j = j + 1
         }
     }
-    for got in actual {
-        let listed = false
-        for want in expected {
-            if want.name == got.name { listed = true }
-        }
-        if !listed { extra.push(got.name.clone()) }
+    loop {
+        if i >= expected.len() { break }
+        missing.push(expected[i].name.clone()); i = i + 1
+    }
+    loop {
+        if j >= actual_sorted.len() { break }
+        extra.push(actual_sorted[j].name.clone()); j = j + 1
     }
     let ok = mismatched.is_empty() && missing.is_empty() && extra.is_empty()
     .Ok(VerifyReport {
@@ -529,6 +777,11 @@ pub struct Component {
     pub supplier: str
     // Lowercase SHA-256 hex of the component artifact; may be "".
     pub sha256: str
+    // Transitive graph edges: refs (purl, else name@version) of
+    // OTHER components in the same SBOM that this component depends
+    // on. Empty means a leaf. Unknown refs, self-edges, duplicates,
+    // and cycles are validation errors.
+    pub depends_on: Vec<str>
 }
 
 pub fn Component.new(name: str, version: str) -> Component {
@@ -540,6 +793,7 @@ pub fn Component.new(name: str, version: str) -> Component {
         license: "",
         supplier: "",
         sha256: "",
+        depends_on: Vec.new<str>(),
     }
 }
 
@@ -576,6 +830,7 @@ priv fn clone_component(c: Component) -> Component {
         license: c.license.clone(),
         supplier: c.supplier.clone(),
         sha256: c.sha256.clone(),
+        depends_on: c.depends_on.clone(),
     }
 }
 
@@ -596,29 +851,133 @@ priv fn kind_error(kind: str) -> str {
     "component kind is not a CycloneDX type: ${kind}"
 }
 
-priv fn purl_error(purl: str) -> str {
+// Percent-decode one purl segment. Invalid escapes (%zz), encoded
+// separators (%2f, %5c), and encoded controls are errors: a purl
+// must not smuggle a path traversal (%2e%2e) past the name check.
+priv fn percent_decode(segment: str) -> Result<str, str> {
+    let buf = std.bytes.Bytes.new()
+    let i: u64 = 0
+    loop {
+        if i >= segment.len() { break }
+        let b = segment.byte(i)
+        if b == 37 {
+            if i + 2 >= segment.len() {
+                return .Err("purl percent escape is malformed: ${segment}")
+            }
+            let hi = hex_value(segment.byte(i + 1))
+            let lo = hex_value(segment.byte(i + 2))
+            if hi < 0 || lo < 0 {
+                return .Err("purl percent escape is malformed: ${segment}")
+            }
+            let decoded = (hi * 16 + lo).to_u8()
+            if decoded < 32 || decoded == 127 || decoded == 47
+                || decoded == 92 {
+                return .Err("purl percent escape encodes a separator or control: ${segment}")
+            }
+            buf.push_byte(decoded)
+            i = i + 3
+        } else {
+            buf.push_byte(b)
+            i = i + 1
+        }
+    }
+    let decoded = buf.to_str() ?? ""
+    if decoded.is_empty() {
+        return .Err("purl segment is not valid UTF-8: ${segment}")
+    }
+    .Ok(decoded)
+}
+
+priv fn purl_segment_decoded(segment: str, allow_at: bool) -> Result<str, str> {
+    if segment.is_empty() {
+        return .Err("purl segment is empty")
+    }
+    let i: u64 = 0
+    loop {
+        if i >= segment.len() { break }
+        let b = segment.byte(i)
+        let ok = (b >= 65 && b <= 90) || (b >= 97 && b <= 122)
+            || is_digit(b) || b == 46 || b == 95 || b == 45 || b == 126
+            || b == 37 || b == 43 || (allow_at && i == 0 && b == 64)
+        if !ok { return .Err("purl segment is malformed: ${segment}") }
+        i = i + 1
+    }
+    let decoded = match percent_decode(segment) {
+        .Ok(v) => v,
+        .Err(m) => return .Err(m),
+    }
+    if decoded == "." || decoded == ".." || decoded.contains("/")
+        || decoded.contains("\\") || has_control(decoded) {
+        return .Err("purl segment is a traversal: ${segment}")
+    }
+    .Ok(decoded)
+}
+
+// A purl must identify THIS component: pkg:type/[namespace/]name
+// with a version that matches the component exactly. Qualifiers
+// (?...) and subpaths (#...) are not supported and are refused
+// rather than carried unvalidated.
+priv fn purl_error(purl: str, name: str, version: str) -> str {
     if purl.is_empty() { return "" }
     if !purl.starts_with("pkg:") {
         return "purl must start with pkg:: ${purl}"
     }
-    if purl.contains(" ") || has_control(purl) {
+    if purl.contains(" ") || has_control(purl) || purl.contains("\\") {
         return "purl contains space or control: ${purl}"
     }
+    if purl.contains("?") || purl.contains("#") {
+        return "purl qualifiers and subpaths are not supported: ${purl}"
+    }
     let rest = purl[4..purl.len()].clone()
-    let slash = (try rest.find("/")).ok()
-    if slash is .None { return "purl has no namespace/name: ${purl}" }
-    let at = slash ?? 0
-    if at == 0 || at + 1 >= rest.len() {
-        return "purl is malformed: ${purl}"
+    let parts = rest.split("/")
+    if parts.len() < 2 || parts.len() > 8 {
+        return "purl has no namespace/name: ${purl}"
+    }
+    let kind = parts[0].clone()
+    if kind.is_empty() || !(kind.byte(0) >= 97 && kind.byte(0) <= 122) {
+        return "purl type is malformed: ${purl}"
     }
     let i: u64 = 0
     loop {
-        if i >= at { break }
-        let b = rest.byte(i)
+        if i >= kind.len() { break }
+        let b = kind.byte(i)
         let ok = (b >= 97 && b <= 122) || is_digit(b)
             || b == 46 || b == 43 || b == 45
         if !ok { return "purl type is malformed: ${purl}" }
         i = i + 1
+    }
+    // Namespace segments (all but type and final name@version).
+    let idx: u64 = 1
+    loop {
+        if idx + 1 >= parts.len() { break }
+        match purl_segment_decoded(parts[idx], true) {
+            .Ok(_) => {},
+            .Err(m) => return m,
+        }
+        idx = idx + 1
+    }
+    let last = parts[parts.len() - 1].clone()
+    let at_parts = last.split("@")
+    if at_parts.len() > 2 {
+        return "purl is malformed: ${purl}"
+    }
+    let purl_name = match purl_segment_decoded(at_parts[0], false) {
+        .Ok(v) => v,
+        .Err(m) => return m,
+    }
+    if ascii_lower(purl_name) != ascii_lower(name) {
+        return "purl name does not match component name: ${purl} vs ${name}"
+    }
+    if at_parts.len() == 2 {
+        let purl_version = match purl_segment_decoded(at_parts[1], false) {
+            .Ok(v) => v,
+            .Err(m) => return m,
+        }
+        if version.is_empty() || purl_version != version {
+            return "purl version does not match component version: ${purl} vs ${version}"
+        }
+    } else if !version.is_empty() {
+        return "purl must carry the component version: ${purl} vs ${version}"
     }
     ""
 }
@@ -660,28 +1019,74 @@ priv fn license_error(license: str) -> str {
         "Artistic-2.0", "Python-2.0", "PostgreSQL", "Unicode-DFS-2016",
         "NOASSERTION", "NONE",
     ]
+    // Known SPDX exception ids: the only legal WITH operands.
+    // "MIT WITH FooException" and "MIT WITH MIT" are refused.
+    let exceptions = [
+        "389-exception", "Asterisk-exception",
+        "Autoconf-exception-2.0", "Autoconf-exception-3.0",
+        "Autoconf-exception-macro", "Bison-exception-1.24",
+        "Bison-exception-2.2", "Bootloader-exception",
+        "Classpath-exception-2.0", "CLISP-exception-2.0",
+        "cryptsetup-OpenSSL-exception", "DigiRule-FOSS-exception",
+        "eCos-exception-2.0", "Fawkes-Runtime-exception",
+        "FLTK-exception", "fmt-exception", "Font-exception-2.0",
+        "freertos-exception-2.0", "GCC-exception-2.0",
+        "GCC-exception-2.0-note", "GCC-exception-3.1",
+        "gnu-javamail-exception", "GPL-3.0-389-ds-base-exception",
+        "GPL-3.0-interface-exception", "GPL-CC-1.0",
+        "GStreamer-exception-2005", "i2p-gpl-java-exception",
+        "KiCad-libraries-exception", "LGPL-3.0-linking-exception",
+        "libpri-OpenH323-exception", "Libtool-exception",
+        "Linux-syscall-note", "LLVM-exception", "LZMA-exception",
+        "mif-exception", "Nokia-Qt-exception-1.1",
+        "OCCT-exception-1.0", "OpenJDK-assembly-exception-1.0",
+        "openvpn-openssl-exception",
+        "PS-or-PDF-font-exception-20170817",
+        "QPL-GPL-INRIA-exception", "Qt-GPL-exception-1.0",
+        "Qt-LGPL-exception-1.1", "Qwt-exception-1.0",
+        "SANE-exception", "SHL-2.0", "SHL-2.1", "stunnel-exception",
+        "SWI-exception", "Swift-exception",
+        "Universal-FOSS-exception-1.0", "u-boot-exception-2.0",
+        "vsftpd-openssl-exception", "WxWindows-exception-3.1",
+        "x11vnc-openssl-exception",
+    ]
     let spaced = license.replace("(", " ( ").replace(")", " ) ")
     let expect_operand = true
     let after_with = false
+    let prev_simple = false
     let saw_token = false
     for token in spaced.split(" ") {
         if token.is_empty() { continue }
         saw_token = true
         if token == "(" {
             if !expect_operand { return "license expression is malformed: ${license}" }
+            prev_simple = false
         } else if token == ")" {
             if expect_operand { return "license expression is malformed: ${license}" }
+            prev_simple = false
         } else if token == "AND" || token == "OR" {
             if expect_operand { return "license expression is malformed: ${license}" }
             expect_operand = true
+            prev_simple = false
         } else if token == "WITH" {
-            if expect_operand || after_with { return "license expression is malformed: ${license}" }
+            // WITH binds to one simple license id, never to a
+            // parenthesized expression or another WITH.
+            if expect_operand || after_with || !prev_simple {
+                return "license expression is malformed: ${license}"
+            }
             expect_operand = true
             after_with = true
+            prev_simple = false
         } else {
             if !expect_operand { return "license expression is malformed: ${license}" }
             if after_with {
                 after_with = false
+                let ok_exception = false
+                for id in exceptions { if id == token { ok_exception = true } }
+                if !ok_exception {
+                    return "license exception is not a known SPDX exception id: ${token}"
+                }
+                prev_simple = false
             } else {
                 let bare = if token.ends_with("+") {
                     token[0..token.len() - 1].clone()
@@ -689,6 +1094,7 @@ priv fn license_error(license: str) -> str {
                 let ok_id = bare.starts_with("LicenseRef-") && bare.len() > 11
                 for id in known { if id == bare { ok_id = true } }
                 if !ok_id { return "license is not a known SPDX id: ${token}" }
+                prev_simple = true
             }
             expect_operand = false
         }
@@ -705,23 +1111,55 @@ priv fn component_ref(c: Component) -> str {
     "${c.name}@${c.version}"
 }
 
+// Supplier is a plain organization name. SPDX actor prefixes
+// ("Organization:", "Person:", "Tool:"), NOASSERTION, emails, and
+// URLs in the supplier field are spoofing: the SPDX renderer adds
+// the "Organization: " prefix itself.
+priv fn supplier_error(supplier: str) -> str {
+    if supplier.is_empty() { return "" }
+    if supplier.len() > 256 || has_control(supplier)
+        || supplier.starts_with(" ") || supplier.ends_with(" ")
+        || supplier.contains("  ") {
+        return "component supplier is malformed"
+    }
+    let lower = ascii_lower(supplier)
+    if lower.starts_with("organization:") || lower.starts_with("person:")
+        || lower.starts_with("tool:") || lower == "noassertion"
+        || lower == "none" {
+        return "component supplier must be a plain organization name"
+    }
+    let i: u64 = 0
+    loop {
+        if i >= supplier.len() { break }
+        let b = supplier.byte(i)
+        let ok = (b >= 65 && b <= 90) || (b >= 97 && b <= 122)
+            || is_digit(b) || b == 32 || b == 46 || b == 44 || b == 38
+            || b == 39 || b == 45 || b >= 128
+        if !ok { return "component supplier is malformed" }
+        i = i + 1
+    }
+    ""
+}
+
 priv fn component_error(c: Component) -> str {
-    if c.name.is_empty() || c.name.len() > 256 || has_control(c.name) {
+    if c.name.is_empty() || c.name.len() > 256 || has_control(c.name)
+        || c.name.contains("/") || c.name.contains("\\")
+        || c.name == "." || c.name == ".." {
         return "component name is malformed"
     }
     if c.version.len() > 128 || c.version.contains(" ")
-        || has_control(c.version) {
+        || has_control(c.version) || c.version.contains("/")
+        || c.version.contains("\\") {
         return "component version is malformed: ${c.name}"
     }
     let e = kind_error(component_kind(c))
     if !e.is_empty() { return e }
-    e = purl_error(c.purl)
+    e = purl_error(c.purl, c.name, c.version)
     if !e.is_empty() { return e }
     e = license_error(c.license)
     if !e.is_empty() { return e }
-    if c.supplier.len() > 256 || has_control(c.supplier) {
-        return "component supplier is malformed: ${c.name}"
-    }
+    e = supplier_error(c.supplier)
+    if !e.is_empty() { return "${e}: ${c.name}" }
     if !c.sha256.is_empty() && !is_sha256_hex(c.sha256) {
         return "component sha256 is malformed: ${c.name}"
     }
@@ -767,31 +1205,105 @@ priv fn sbom_error(sbom: Sbom) -> str {
         if sbom.document_namespace.contains("#") {
             return "document_namespace must not contain a fragment"
         }
+        let lower_ns = ascii_lower(sbom.document_namespace)
+        if !lower_ns.starts_with("https://")
+            && !lower_ns.starts_with("http://")
+            && !lower_ns.starts_with("urn:") {
+            return "document_namespace must be an https, http, or urn URI"
+        }
     }
     if sbom.components.len() > 10000 { return "too many components" }
     let root_ref = component_ref(Component.new(sbom.name, sbom.version))
     for c in sbom.components {
-        if component_ref(c) == root_ref {
+        if ascii_lower(component_ref(c)) == ascii_lower(root_ref) {
             return "component collides with the SBOM root: ${root_ref}"
         }
     }
-    let i: u64 = 0
-    loop {
-        if i >= sbom.components.len() { break }
-        e = component_error(sbom.components[i])
+    let refs = Vec.new<str>()
+    for c in sbom.components {
+        e = component_error(c)
         if !e.is_empty() { return e }
-        let j = i + 1
-        loop {
-            if j >= sbom.components.len() { break }
-            if component_ref(sbom.components[j])
-                == component_ref(sbom.components[i]) {
-                return "duplicate component: ${component_ref(sbom.components[i])}"
-            }
-            j = j + 1
+        // Case-insensitive: Alpha@1.0.0 and alpha@1.0.0 are one
+        // component claimed twice.
+        refs.push(ascii_lower(component_ref(c)))
+    }
+    let dup = first_duplicate(refs)
+    if !dup.is_empty() { return "duplicate component: ${dup}" }
+    graph_error(sbom)
+}
+
+// Transitive dependency graph validation: every depends_on ref must
+// name another component in this SBOM, with no self-edges, no
+// duplicate edges, and no cycles (Kahn topological elimination,
+// O(components + edges)).
+priv fn graph_error(sbom: Sbom) -> str {
+    let refs = Vec.new<str>()
+    for c in sbom.components { refs.push(component_ref(c)) }
+    let sorted_refs = sort_strs(refs)
+    let remaining = Map.new<str, u64>()
+    let dependents = Map.new<str, Vec<str>>()
+    for c in sbom.components {
+        let own = component_ref(c)
+        if c.depends_on.len() > 10000 {
+            return "too many depends_on edges: ${own}"
         }
-        i = i + 1
+        let edge_dup = first_duplicate(c.depends_on)
+        if !edge_dup.is_empty() {
+            return "duplicate depends_on edge ${own} -> ${edge_dup}"
+        }
+        remaining.insert(own.clone(), c.depends_on.len())
+        for dep in c.depends_on {
+            if dep == own {
+                return "component depends on itself: ${own}"
+            }
+            if !contains_sorted(sorted_refs, dep) {
+                return "depends_on names an unknown component: ${own} -> ${dep}"
+            }
+            let list = dependents.lookup(dep) ?? Vec.new<str>()
+            list.push(own.clone())
+            dependents.insert(dep.clone(), list)
+        }
+    }
+    let queue = Vec.new<str>()
+    for c in sbom.components {
+        if c.depends_on.is_empty() { queue.push(component_ref(c)) }
+    }
+    let head: u64 = 0
+    let processed: u64 = 0
+    loop {
+        if head >= queue.len() { break }
+        let done_ref = queue[head].clone()
+        head = head + 1
+        processed = processed + 1
+        for dependent in dependents.lookup(done_ref) ?? Vec.new<str>() {
+            let left = (remaining.lookup(dependent) ?? 0) - 1
+            remaining.insert(dependent.clone(), left)
+            if left == 0 { queue.push(dependent.clone()) }
+        }
+    }
+    if processed < sbom.components.len() {
+        return "component dependency graph has a cycle"
     }
     ""
+}
+
+// Direct dependencies of the root: components no other component
+// depends on. With no edges at all that is every component (the
+// historical flat graph); with edges, transitive components are
+// reached through their dependents instead of the root.
+priv fn direct_refs(components: Vec<Component>) -> Vec<str> {
+    let depended = Vec.new<str>()
+    for c in components {
+        for dep in c.depends_on { depended.push(dep.clone()) }
+    }
+    let sorted_depended = sort_strs(depended)
+    let out = Vec.new<str>()
+    for c in components {
+        if !contains_sorted(sorted_depended, component_ref(c)) {
+            out.push(component_ref(c))
+        }
+    }
+    out
 }
 
 pub fn validate_sbom(sbom: Sbom) -> Result<(), str> {
@@ -807,22 +1319,42 @@ priv fn component_compare(a: Component, b: Component) -> i64 {
     str_compare(a.purl, b.purl)
 }
 
-priv fn sort_components(components: Vec<Component>) -> Vec<Component> {
-    let out = Vec.new<Component>()
-    for c in components { out.push(clone_component(c)) }
-    let i: u64 = 1
+priv fn sort_components(items: Vec<Component>) -> Vec<Component> {
+    if items.len() < 2 {
+        let out = Vec.new<Component>()
+        for item in items { out.push(clone_component(item)) }
+        return out
+    }
+    let mid = items.len() / 2
+    let left_in = Vec.new<Component>()
+    let right_in = Vec.new<Component>()
+    let i: u64 = 0
     loop {
-        if i >= out.len() { break }
-        let j = i
-        loop {
-            if j == 0 { break }
-            if component_compare(out[j], out[j - 1]) >= 0 { break }
-            let tmp = clone_component(out[j])
-            out[j] = clone_component(out[j - 1])
-            out[j - 1] = tmp
-            j = j - 1
-        }
+        if i >= items.len() { break }
+        if i < mid { left_in.push(clone_component(items[i])) }
+        else { right_in.push(clone_component(items[i])) }
         i = i + 1
+    }
+    let left = sort_components(left_in)
+    let right = sort_components(right_in)
+    let out = Vec.new<Component>()
+    let a: u64 = 0
+    let b: u64 = 0
+    loop {
+        if a >= left.len() || b >= right.len() { break }
+        if component_compare(left[a], right[b]) <= 0 {
+            out.push(clone_component(left[a])); a = a + 1
+        } else {
+            out.push(clone_component(right[b])); b = b + 1
+        }
+    }
+    loop {
+        if a >= left.len() { break }
+        out.push(clone_component(left[a])); a = a + 1
+    }
+    loop {
+        if b >= right.len() { break }
+        out.push(clone_component(right[b])); b = b + 1
     }
     out
 }
@@ -830,8 +1362,10 @@ priv fn sort_components(components: Vec<Component>) -> Vec<Component> {
 // CycloneDX 1.5 JSON, pretty-printed with two-space indent,
 // components sorted by name/version/purl. The root component is the
 // release itself (type "application"); every component carries a
-// bom-ref (its purl, else name@version), and a dependsOn edge from
-// the root to each component is emitted under "dependencies".
+// bom-ref (its purl, else name@version). Under "dependencies" the
+// root dependsOn the direct components (those no other component
+// depends on) and every component carries its own dependsOn edges,
+// so the transitive graph survives the document.
 pub fn sbom_cyclonedx_json(sbom: Sbom) -> Result<str, str> {
     let e = sbom_error(sbom)
     if !e.is_empty() { return .Err(e) }
@@ -893,16 +1427,32 @@ pub fn sbom_cyclonedx_json(sbom: Sbom) -> Result<str, str> {
     out.push("    {\n")
     out.push("      \"ref\": ${json_str(component_ref(Component.new(sbom.name, sbom.version)))},\n")
     out.push("      \"dependsOn\": [")
+    let direct = direct_refs(components)
     let i: u64 = 0
     loop {
-        if i >= components.len() { break }
+        if i >= direct.len() { break }
         if i > 0 { out.push(", ") }
-        out.push(json_str(component_ref(components[i])))
+        out.push(json_str(direct[i]))
         i = i + 1
     }
     out.push("]\n")
-    out.push("    }\n")
-    out.push("  ]\n")
+    out.push("    }")
+    for c in components {
+        out.push(",\n    {\n")
+        out.push("      \"ref\": ${json_str(component_ref(c))},\n")
+        out.push("      \"dependsOn\": [")
+        let deps = sort_strs(c.depends_on)
+        let k: u64 = 0
+        loop {
+            if k >= deps.len() { break }
+            if k > 0 { out.push(", ") }
+            out.push(json_str(deps[k]))
+            k = k + 1
+        }
+        out.push("]\n")
+        out.push("    }")
+    }
+    out.push("\n  ]\n")
     out.push("}\n")
     .Ok(out)
 }
@@ -922,15 +1472,36 @@ priv fn spdx_id_part(name: str) -> str {
     if s.is_empty() { "package" } else { s }
 }
 
+priv fn namespace_field(material: str, value: str) -> str {
+    "${material}${value.len()}:${value}|"
+}
+
 priv fn spdx_namespace(sbom: Sbom) -> str {
     if !sbom.document_namespace.is_empty() {
         return sbom.document_namespace.clone()
     }
     // Content-addressed default: two different SBOMs never share a
-    // namespace just for sharing name+version.
-    let material = "${sbom.name}|${sbom.version}|${sbom.timestamp}"
-    for c in sbom.components {
-        material.push("|${component_ref(c)}:${c.sha256}:${c.license}")
+    // namespace just for sharing name+version. The hash material
+    // is canonical: components sorted (input order does not
+    // matter), every component field included (supplier and kind
+    // too, not just ref/hash/license), length-prefixed so field
+    // boundaries cannot be spliced.
+    let material = ""
+    material = namespace_field(material, sbom.name)
+    material = namespace_field(material, sbom.version)
+    material = namespace_field(material, sbom.timestamp)
+    material = namespace_field(material, sbom.serial_number)
+    for c in sort_components(sbom.components) {
+        material = namespace_field(material, c.name)
+        material = namespace_field(material, c.version)
+        material = namespace_field(material, component_kind(c))
+        material = namespace_field(material, c.purl)
+        material = namespace_field(material, c.license)
+        material = namespace_field(material, c.supplier)
+        material = namespace_field(material, c.sha256)
+        for dep in sort_strs(c.depends_on) {
+            material = namespace_field(material, ">${dep}")
+        }
     }
     "https://spdx.org/spdxdocs/${spdx_id_part(sbom.name)}-${spdx_id_part(sbom.version)}-${sha256_hex_str(material)[0..16]}"
 }
@@ -939,8 +1510,9 @@ priv fn spdx_namespace(sbom: Sbom) -> str {
 // filesAnalyzed false, a purl externalRef when present, a SHA256
 // checksum when present, and licenseConcluded from the SPDX
 // expression ("NOASSERTION" when unknown). Relationships state that
-// the document DESCRIBES the root package, which DEPENDS_ON each
-// component package.
+// the document DESCRIBES the root package, which DEPENDS_ON the
+// direct component packages; each component DEPENDS_ON its own
+// transitive dependencies.
 pub fn sbom_spdx_json(sbom: Sbom) -> Result<str, str> {
     let e = sbom_error(sbom)
     if !e.is_empty() { return .Err(e) }
@@ -1003,11 +1575,21 @@ pub fn sbom_spdx_json(sbom: Sbom) -> Result<str, str> {
     out.push("\n  ],\n")
     out.push("  \"relationships\": [\n")
     out.push("    {\"spdxElementId\": \"SPDXRef-DOCUMENT\", \"relationshipType\": \"DESCRIBES\", \"relatedSpdxElement\": ${json_str(root_id)}}")
+    let id_of = Map.new<str, str>()
     let j: u64 = 0
     loop {
         if j >= components.len() { break }
-        out.push(",\n    {\"spdxElementId\": ${json_str(root_id)}, \"relationshipType\": \"DEPENDS_ON\", \"relatedSpdxElement\": ${json_str("SPDXRef-Package-${spdx_id_part(components[j].name)}-${j}")}}")
+        id_of.insert(component_ref(components[j]),
+            "SPDXRef-Package-${spdx_id_part(components[j].name)}-${j}")
         j = j + 1
+    }
+    for ref in direct_refs(components) {
+        out.push(",\n    {\"spdxElementId\": ${json_str(root_id)}, \"relationshipType\": \"DEPENDS_ON\", \"relatedSpdxElement\": ${json_str(id_of.lookup(ref) ?? "")}}")
+    }
+    for c in components {
+        for dep in sort_strs(c.depends_on) {
+            out.push(",\n    {\"spdxElementId\": ${json_str(id_of.lookup(component_ref(c)) ?? "")}, \"relationshipType\": \"DEPENDS_ON\", \"relatedSpdxElement\": ${json_str(id_of.lookup(dep) ?? "")}}")
+        }
     }
     out.push("\n  ]\n")
     out.push("}\n")

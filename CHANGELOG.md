@@ -5,14 +5,60 @@ The format follows Keep a Changelog, and versions follow semantic versioning.
 
 ## [Unreleased]
 
-- Library shape for registry listing (bloodbank): removed `entry` from the
-  library manifest, declared `caps: []` (smallest true set; see manifest),
-  moved the example program to the `examples/` workspace member, and pinned
-  the toolchain in `workspace.blood`.
-
 ## [0.1.0] - 2026-12-31
 
+### Security
+
+- Differential-probe hardening, fail-closed (breaking for inputs
+  that previously slipped through): checksum artifact names
+  refuse shell/glob characters and spaces (`*evil`, `a b.txt`)
+  and duplicates are case-insensitive; SBOM purls must match the
+  component name and version exactly, with valid percent-escapes
+  only (no `%zz`, `%2e%2e` traversal, qualifiers, or subpaths),
+  component duplicates and root collisions are case-insensitive,
+  suppliers must be plain organization names (no
+  `Organization:`/`Person:` spoofing), and license `WITH` takes
+  only known SPDX exception ids after a simple license; the
+  default SPDX namespace hashes components in canonical order
+  over every field including supplier and kind; provenance URIs
+  use a scheme allowlist (no `javascript:` builder ids), refuse
+  userinfo and sensitive query parameters, builder/build-type
+  ids must be query-free https, and secret-looking parameters
+  never render into the statement; changelog insertion ignores
+  headings inside code fences, requires descending version
+  order and a newer-than-latest version, refuses unmatched
+  Unreleased draft content instead of deleting/splicing it, and
+  entries refuse HTML and `javascript:` links; prerelease
+  bumping increments numeric identifiers of any magnitude
+  without overflow downgrade; `package_version` ignores version
+  lines inside string literals, comments, and nested blocks;
+  DSSE envelopes accept only the in-toto payload type.
+
 ### Added
+
+- Library shape for registry listing (bloodbank): the root manifest has
+  no `entry`, declares `caps: []` (smallest true set), the example
+  program lives in the `examples/` workspace member, and the toolchain
+  is pinned in `workspace.blood`.
+- Local tag+checksum release gate (`scripts/release-gate.sh`,
+  `RELEASE-GATE.md`, `SHA256SUMS` with file-list completeness).
+- Hardening with named negative tests: DSSE envelopes refuse empty or
+  duplicate key ids and implausibly short signatures,
+  `validate_provenance_release` requires digest-pinned source and
+  materials, SBOMs refuse root-colliding components and nonsense SPDX
+  license expressions with content-addressed SPDX namespaces and a
+  single `TOOL_VERSION`, breaking-change footers count in
+  non-conventional commits, and changelog duplicate detection
+  normalizes `v` prefixes and build metadata. SBOMs carry the
+  transitive dependency graph (`Component.depends_on`; root edges
+  to direct components, per-component edges in CycloneDX and SPDX,
+  unknown/self/duplicate/cyclic edges refused); sorting,
+  duplicate checks, and checksum verification are O(n log n)
+  (merge sort / merge-join) instead of pairwise O(n^2);
+  `set_package_version` preserves tab indent and trailing
+  comments. CI pins `actions/checkout` by full SHA, the Blood
+  installer by SHA-256, the runner image, and `clang-18`,
+  enforced by the release gate.
 
 - SHA-256 checksums manifests in GNU coreutils `sha256sum` format, with strict parsing (binary-mode marker, comments, CRLF) and a matched / mismatched / missing / extra verification report.
 - SBOM generation from one component list as CycloneDX 1.5 JSON and SPDX 2.3 JSON, with purls, SPDX license expressions, suppliers, and SHA-256 hashes.

@@ -200,14 +200,60 @@ pub fn compare_semver(a: str, b: str) -> Result<i64, str> {
     .Ok(compare_semver_values(left, right))
 }
 
+// Increment a numeric identifier of any magnitude as a string:
+// parse_u64 overflowed huge identifiers to 0, so bumping
+// alpha.99999999999999999999999 downgraded it to alpha.1.
+priv fn increment_numeric(ident: str) -> str {
+    let buf = std.bytes.Bytes.new()
+    let i: u64 = 0
+    loop {
+        if i >= ident.len() { break }
+        buf.push_byte(ident.byte(i))
+        i = i + 1
+    }
+    let pos = ident.len()
+    let carry = true
+    loop {
+        if pos == 0 || !carry { break }
+        pos = pos - 1
+        let digit = ident.byte(pos)
+        if digit == 57 {
+            // Rewrite this position to 0 via a rebuilt buffer.
+            let rebuilt = std.bytes.Bytes.new()
+            let j: u64 = 0
+            loop {
+                if j >= ident.len() { break }
+                if j == pos { rebuilt.push_byte(48) }
+                else if j > pos { rebuilt.push_byte(48) }
+                else { rebuilt.push_byte(ident.byte(j)) }
+                j = j + 1
+            }
+            buf = rebuilt
+        } else {
+            let rebuilt = std.bytes.Bytes.new()
+            let j: u64 = 0
+            loop {
+                if j >= ident.len() { break }
+                if j == pos { rebuilt.push_byte(digit + 1) }
+                else if j > pos { rebuilt.push_byte(48) }
+                else { rebuilt.push_byte(ident.byte(j)) }
+                j = j + 1
+            }
+            buf = rebuilt
+            carry = false
+        }
+    }
+    let out = buf.to_str() ?? ident.clone()
+    if carry { "1${out}" } else { out }
+}
+
 priv fn bump_prerelease_value(prerelease: str, label: str) -> str {
     if !label.is_empty() {
         if prerelease == label { return "${label}.1" }
         if prerelease.starts_with("${label}.") {
             let tail = prerelease[label.len() + 1..prerelease.len()].clone()
             if is_numeric_ident(tail) && !tail.contains(".") {
-                let n = std.num.parse_u64(tail) ?? 0
-                return "${label}.${n + 1}"
+                return "${label}.${increment_numeric(tail)}"
             }
         }
         return "${label}.1"
@@ -215,7 +261,6 @@ priv fn bump_prerelease_value(prerelease: str, label: str) -> str {
     let parts = prerelease.split(".")
     let last = parts[parts.len() - 1]
     if is_numeric_ident(last) {
-        let n = std.num.parse_u64(last) ?? 0
         let out = ""
         let i: u64 = 0
         loop {
@@ -225,7 +270,7 @@ priv fn bump_prerelease_value(prerelease: str, label: str) -> str {
             i = i + 1
         }
         if parts.len() > 1 { out.push(".") }
-        out.push("${n + 1}")
+        out.push(increment_numeric(last))
         return out
     }
     "${prerelease}.1"
@@ -504,6 +549,34 @@ priv fn entries_changelog_error(entries: Vec<ChangeEntry>) -> str {
         if text.is_empty() || text.len() > 1024 || has_control(entries[i].text) {
             return "changelog entry text is malformed"
         }
+        // Entries render into published Markdown/HTML: no raw
+        // HTML, event handlers, or javascript:/data: links.
+        let lower = ascii_lower(text)
+        for bad in ["javascript:", "vbscript:", "data:text/html",
+            "<script", "<iframe", "<img", "<svg", "<object",
+            "<embed", "<form", "<a ", "<a>", "onerror=",
+            "onclick=", "onload="] {
+            if lower.contains(bad) {
+                return "changelog entry contains HTML or an unsafe link: ${text}"
+            }
+        }
+        let rest = lower.clone()
+        loop {
+            let at = (try rest.find("](")).ok()
+            if at is .None { break }
+            let dest_full = rest[(at ?? 0) + 2..rest.len()].clone()
+            let dest = dest_full.split(")")[0].split(" ")[0].trim().clone()
+            if dest.starts_with("//") {
+                return "changelog entry link is protocol-relative: ${text}"
+            }
+            if dest.contains(":")
+                && !dest.starts_with("https://")
+                && !dest.starts_with("http://")
+                && !dest.starts_with("mailto:") {
+                return "changelog entry link scheme is not allowed: ${text}"
+            }
+            rest = dest_full
+        }
         let j = i + 1
         loop {
             if j >= entries.len() { break }
@@ -546,28 +619,46 @@ pub fn changelog_section(version: str, date: str, entries: Vec<ChangeEntry>) -> 
     .Ok(out)
 }
 
+// Fenced code blocks (``` or ~~~) hide their contents from
+// heading scans: a "## [9.9.9]" inside an example is not a
+// release, and must not block or reorder a real insertion.
+priv fn fence_char(trimmed: str) -> str {
+    if trimmed.starts_with("```") { return "`" }
+    if trimmed.starts_with("~~~") { return "~" }
+    ""
+}
+
+priv fn normalized_version(v: SemVer) -> str {
+    let core = "${v.major}.${v.minor}.${v.patch}"
+    if !v.prerelease.is_empty() { core.push("-${v.prerelease}") }
+    core
+}
+
 // Versions already released in a changelog, in document order,
-// from "## [x.y.z]" headings (Unreleased is skipped).
+// from "## [x.y.z]" headings outside code fences (Unreleased is
+// skipped). A heading whose suffix is not empty or " - <date>"
+// is not a release heading.
 pub fn changelog_versions(text: str) -> Vec<str> {
     let out = Vec.new<str>()
+    let in_fence = ""
     for line in text.lines() {
         let trimmed = line.trim()
+        let fence = fence_char(trimmed)
+        if !fence.is_empty() {
+            if in_fence.is_empty() { in_fence = fence }
+            else if in_fence == fence { in_fence = "" }
+            continue
+        }
+        if !in_fence.is_empty() { continue }
         if trimmed.starts_with("## [") {
             let close = (try trimmed.find("]")).ok()
             if close is .Some(at) && at > 4 {
                 let version = trimmed[4..at].clone()
-                if version != "Unreleased" {
+                let suffix = trimmed[at + 1..trimmed.len()].trim().clone()
+                if version != "Unreleased"
+                    && (suffix.is_empty() || suffix.starts_with("- ")) {
                     match parse_semver(version) {
-                        .Ok(v) => {
-                            // Normalize v-prefix and build metadata so
-                            // [v1.2.0], [1.2.0+build] and 1.2.0 are
-                            // one released version, not three.
-                            let core = "${v.major}.${v.minor}.${v.patch}"
-                            if !v.prerelease.is_empty() {
-                                core.push("-${v.prerelease}")
-                            }
-                            out.push(core)
-                        },
+                        .Ok(v) => out.push(normalized_version(v)),
                         .Err(_) => {},
                     }
                 }
@@ -588,40 +679,135 @@ pub fn changelog_insert(existing: str, version: str, date: str, entries: Vec<Cha
         .Err(m) => return .Err(m),
     }
     let wanted = match parse_semver(version) {
-        .Ok(v) => {
-            let core = "${v.major}.${v.minor}.${v.patch}"
-            if !v.prerelease.is_empty() { core.push("-${v.prerelease}") }
-            core
-        },
+        .Ok(v) => normalized_version(v),
         .Err(m) => return .Err(m),
-    }
-    for released in changelog_versions(existing) {
-        if released == wanted {
-            return .Err("changelog already has a section for ${wanted}")
-        }
     }
     if existing.trim().is_empty() {
         return .Ok("# Changelog\n\nAll notable changes to this package are documented in this file.\nThe format follows Keep a Changelog, and versions follow semantic versioning.\n\n## [Unreleased]\n\n${section}")
     }
+    // Scan headings outside code fences. The existing document
+    // must already be well-formed: one Unreleased section at
+    // most, release headings with a clean suffix, versions in
+    // strictly descending order, and the new version newer than
+    // the latest release. Anything else is refused instead of
+    // splicing a section into a document we cannot trust.
     let lines = existing.lines()
-    let insert_at = lines.len()
-    let in_unreleased = false
+    let in_fence = ""
     let unreleased_at = lines.len()
+    let unreleased_count: u64 = 0
+    let insert_at = lines.len()
+    let heading_versions = Vec.new<str>()
     let i: u64 = 0
     loop {
         if i >= lines.len() { break }
         let trimmed = lines[i].trim()
-        if trimmed == "## [Unreleased]" || trimmed == "## Unreleased" {
-            in_unreleased = true
-            unreleased_at = i
-        } else if trimmed.starts_with("## [") || trimmed.starts_with("## v")
-            || (trimmed.starts_with("## ") && in_unreleased) {
-            insert_at = i
-            break
+        let fence = fence_char(trimmed)
+        if !fence.is_empty() {
+            if in_fence.is_empty() { in_fence = fence }
+            else if in_fence == fence { in_fence = "" }
+            i = i + 1
+            continue
+        }
+        if in_fence.is_empty() {
+            if trimmed == "## [Unreleased]" || trimmed == "## Unreleased" {
+                unreleased_count = unreleased_count + 1
+                if unreleased_at == lines.len() { unreleased_at = i }
+            } else if trimmed.starts_with("## [") {
+                let close = (try trimmed.find("]")).ok()
+                if close is .Some(at) && at > 4 {
+                    let raw = trimmed[4..at].clone()
+                    let suffix = trimmed[at + 1..trimmed.len()].trim().clone()
+                    match parse_semver(raw) {
+                        .Ok(v) => {
+                            if !suffix.is_empty()
+                                && !suffix.starts_with("- ") {
+                                return .Err("changelog release heading is malformed: ${trimmed}")
+                            }
+                            heading_versions.push(normalized_version(v))
+                            if insert_at == lines.len() { insert_at = i }
+                        },
+                        .Err(_) => {
+                            if raw == "Unreleased" {
+                                return .Err("changelog Unreleased heading is malformed: ${trimmed}")
+                            }
+                            return .Err("changelog heading is not a version: ${trimmed}")
+                        },
+                    }
+                }
+            } else if trimmed.starts_with("## v")
+                || (trimmed.starts_with("## ") && trimmed.len() > 3
+                    && is_digit(trimmed.byte(3))) {
+                return .Err("changelog release heading must use [version] form: ${trimmed}")
+            } else if trimmed.starts_with("## ")
+                && unreleased_count > 0 && insert_at == lines.len()
+                && i > unreleased_at {
+                // A non-release heading ends the Unreleased body.
+                insert_at = i
+            }
         }
         i = i + 1
     }
-    if !in_unreleased && insert_at == lines.len() {
+    if unreleased_count > 1 {
+        return .Err("changelog has multiple Unreleased sections")
+    }
+    for released in heading_versions {
+        if released == wanted {
+            return .Err("changelog already has a section for ${wanted}")
+        }
+    }
+    let k: u64 = 0
+    loop {
+        if k + 1 >= heading_versions.len() { break }
+        let cmp = match compare_semver(heading_versions[k], heading_versions[k + 1]) {
+            .Ok(v) => v,
+            .Err(m) => return .Err(m),
+        }
+        if cmp != 1 {
+            return .Err("changelog versions are not in descending order: ${heading_versions[k]} then ${heading_versions[k + 1]}")
+        }
+        k = k + 1
+    }
+    if !heading_versions.is_empty() {
+        let cmp = match compare_semver(wanted, heading_versions[0]) {
+            .Ok(v) => v,
+            .Err(m) => return .Err(m),
+        }
+        if cmp != 1 {
+            return .Err("new version ${wanted} is not newer than the latest release ${heading_versions[0]}")
+        }
+    }
+    // Unreleased draft handling: the body is released into the
+    // new section only when every draft bullet is among the
+    // entries being released. Unmatched draft content is an
+    // error, never silently deleted or spliced into the release.
+    if unreleased_count == 1 {
+        let body_end = if insert_at == lines.len() {
+            lines.len()
+        } else {
+            insert_at
+        }
+        let j = unreleased_at + 1
+        loop {
+            if j >= body_end { break }
+            let trimmed = lines[j].trim()
+            if !trimmed.is_empty() && !trimmed.starts_with("### ") {
+                if trimmed.starts_with("- ") {
+                    let bullet = trimmed[2..trimmed.len()].trim().clone()
+                    let matched = false
+                    for entry in entries {
+                        if entry.text.trim() == bullet { matched = true }
+                    }
+                    if !matched {
+                        return .Err("Unreleased draft entry is not in the release entries: ${bullet}")
+                    }
+                } else {
+                    return .Err("Unreleased section has draft content that is not a changelog entry: ${trimmed}")
+                }
+            }
+            j = j + 1
+        }
+    }
+    if unreleased_count == 0 && insert_at == lines.len() {
         // No release headings at all: append after the existing text.
         let base = existing.clone()
         if !base.ends_with("\n") { base.push("\n") }
@@ -633,10 +819,9 @@ pub fn changelog_insert(existing: str, version: str, date: str, entries: Vec<Cha
     i = 0
     loop {
         if i >= insert_at { break }
-        // The Unreleased body is released into the new section
-        // (callers pass those entries); keeping it would duplicate
-        // every entry under Unreleased forever. Heading stays, empty.
-        if in_unreleased && i > unreleased_at && i < insert_at {
+        // The Unreleased body was released into the new section
+        // (verified above); heading stays, empty.
+        if unreleased_count == 1 && i > unreleased_at && i < insert_at {
             i = i + 1
             continue
         }
@@ -659,14 +844,213 @@ pub fn changelog_insert(existing: str, version: str, date: str, entries: Vec<Cha
 
 // ---------- package.blood version ----------
 
-// The version declared by the single `version: "..."` line of a
-// package.blood manifest.
+// Which lines declare the package version. Lexical scan, not a
+// line grep: a "version:" line inside a string literal, a line
+// or block comment, or a nested block (a Dep { version: ... })
+// is not the package version and is ignored. When a Package
+// block exists, only a version line at its top level counts;
+// without one, bare top-level version lines count (legacy
+// fragments). Unterminated strings/comments, string
+// interpolation, and unbalanced braces are errors.
+priv fn package_version_lines(text: str) -> Result<Vec<bool>, str> {
+    let lines = text.lines()
+    let line_normal = Vec.new<bool>()
+    let line_in_package = Vec.new<bool>()
+    let state = "normal"
+    let block_depth: u64 = 0
+    let raw_hashes: u64 = 0
+    let depth: u64 = 0
+    let in_package = false
+    let package_depth: u64 = 0
+    let saw_package = false
+    let pending_package = false
+    let line_idx: u64 = 0
+    if !lines.is_empty() {
+        line_normal.push(true)
+        line_in_package.push(false)
+    }
+    let i: u64 = 0
+    loop {
+        if i >= text.len() { break }
+        let b = text.byte(i)
+        let next: u64 = if i + 1 < text.len() {
+            text.byte(i + 1).to_u64()
+        } else { 0 }
+        if b == 10 {
+            if state == "line" { state = "normal" }
+            i = i + 1
+            line_idx = line_idx + 1
+            if line_idx < lines.len() {
+                line_normal.push(state == "normal")
+                line_in_package.push(in_package && depth == package_depth)
+            }
+            continue
+        }
+        if state == "line" {
+            i = i + 1
+            continue
+        }
+        if state == "block" {
+            if b == 47 && next == 42 {
+                block_depth = block_depth + 1
+                i = i + 2
+                continue
+            }
+            if b == 42 && next == 47 {
+                block_depth = block_depth - 1
+                i = i + 2
+                if block_depth == 0 { state = "normal" }
+                continue
+            }
+            i = i + 1
+            continue
+        }
+        if state == "string" {
+            if b == 92 && next != 10 && i + 1 < text.len() {
+                i = i + 2
+                continue
+            }
+            if b == 36 && next == 123 {
+                return .Err("package text contains string interpolation")
+            }
+            if b == 34 { state = "normal" }
+            i = i + 1
+            continue
+        }
+        if state == "raw" {
+            if b == 34 {
+                let hashes: u64 = 0
+                let j = i + 1
+                loop {
+                    if j >= text.len() || text.byte(j) != 35 { break }
+                    hashes = hashes + 1
+                    j = j + 1
+                }
+                if hashes >= raw_hashes {
+                    state = "normal"
+                    i = j
+                    continue
+                }
+            }
+            i = i + 1
+            continue
+        }
+        // Normal state.
+        if b == 47 && next == 47 {
+            state = "line"
+            i = i + 2
+            continue
+        }
+        if b == 47 && next == 42 {
+            state = "block"
+            block_depth = 1
+            i = i + 2
+            continue
+        }
+        if b == 34 {
+            state = "string"
+            pending_package = false
+            i = i + 1
+            continue
+        }
+        if b == 114 && next == 35 {
+            let prev_ok = if i == 0 { true } else {
+                let prev = text.byte(i - 1)
+                !((prev >= 65 && prev <= 90) || (prev >= 97 && prev <= 122)
+                    || is_digit(prev) || prev == 95)
+            }
+            if prev_ok {
+                let hashes: u64 = 0
+                let j = i + 1
+                loop {
+                    if j >= text.len() || text.byte(j) != 35 { break }
+                    hashes = hashes + 1
+                    j = j + 1
+                }
+                if j < text.len() && text.byte(j) == 34 {
+                    state = "raw"
+                    raw_hashes = hashes
+                    pending_package = false
+                    i = j + 1
+                    continue
+                }
+            }
+        }
+        if b == 123 {
+            depth = depth + 1
+            if pending_package {
+                in_package = true
+                saw_package = true
+                package_depth = depth
+                pending_package = false
+            }
+            i = i + 1
+            continue
+        }
+        if b == 125 {
+            if depth == 0 {
+                return .Err("package text has unbalanced braces")
+            }
+            if in_package && depth == package_depth {
+                in_package = false
+            }
+            depth = depth - 1
+            pending_package = false
+            i = i + 1
+            continue
+        }
+        if (b >= 65 && b <= 90) || (b >= 97 && b <= 122) || b == 95 {
+            let start = i
+            loop {
+                if i >= text.len() { break }
+                let c = text.byte(i)
+                let ident = (c >= 65 && c <= 90) || (c >= 97 && c <= 122)
+                    || is_digit(c) || c == 95
+                if !ident { break }
+                i = i + 1
+            }
+            pending_package = text[start..i] == "Package"
+            continue
+        }
+        if b != 32 && b != 9 && b != 13 {
+            pending_package = false
+        }
+        i = i + 1
+    }
+    if state == "string" || state == "raw" || state == "block" {
+        return .Err("package text has an unterminated string or comment")
+    }
+    if depth != 0 {
+        return .Err("package text has unbalanced braces")
+    }
+    let flags = Vec.new<bool>()
+    let idx: u64 = 0
+    loop {
+        if idx >= lines.len() { break }
+        let counted = idx < line_normal.len() && line_normal[idx]
+            && lines[idx].trim().starts_with("version:")
+            && (!saw_package || line_in_package[idx])
+        flags.push(counted)
+        idx = idx + 1
+    }
+    .Ok(flags)
+}
+
+// The version declared by the single top-level `version: "..."`
+// line of a package.blood manifest.
 pub fn package_version(package_text: str) -> Result<str, str> {
+    let flags = match package_version_lines(package_text) {
+        .Ok(v) => v,
+        .Err(m) => return .Err(m),
+    }
     let found = ""
     let count: u64 = 0
+    let idx: u64 = 0
     for line in package_text.lines() {
-        let trimmed = line.trim()
-        if trimmed.starts_with("version:") {
+        let counted = idx < flags.len() && flags[idx]
+        idx = idx + 1
+        if counted {
+            let trimmed = line.trim()
             let rest = trimmed[8..trimmed.len()].trim()
             if rest.len() < 2 || !rest.starts_with("\"") {
                 return .Err("package version line is malformed: ${line}")
@@ -694,7 +1078,9 @@ pub fn package_version(package_text: str) -> Result<str, str> {
 }
 
 // Rewrite the version line, preserving the rest of the manifest
-// byte for byte (line endings become LF).
+// byte for byte (line endings become LF). Only the counted
+// top-level version line is rewritten; version lines inside
+// strings, comments, or nested blocks are preserved as-is.
 pub fn set_package_version(package_text: str, new_version: str) -> Result<str, str> {
     let wanted = match parse_semver(new_version) {
         .Ok(v) => format_semver(v),
@@ -704,11 +1090,27 @@ pub fn set_package_version(package_text: str, new_version: str) -> Result<str, s
         .Ok(v) => v,
         .Err(m) => return .Err(m),
     }
+    let flags = match package_version_lines(package_text) {
+        .Ok(v) => v,
+        .Err(m) => return .Err(m),
+    }
     let out = ""
+    let idx: u64 = 0
     for line in package_text.lines() {
-        let trimmed = line.trim()
-        if trimmed.starts_with("version:") {
-            let indent_len = line.len() - line.trim().len()
+        let counted = idx < flags.len() && flags[idx]
+        idx = idx + 1
+        if counted {
+            let trimmed = line.trim()
+            // Leading whitespace only: trailing spaces or a comment
+            // must not leak into the indent (that used to splice
+            // content characters into the rewritten line).
+            let indent_len: u64 = 0
+            loop {
+                if indent_len >= line.len() { break }
+                let b = line.byte(indent_len)
+                if b != 32 && b != 9 { break }
+                indent_len = indent_len + 1
+            }
             let indent = line[0..indent_len].clone()
             let rest = trimmed[8..trimmed.len()].trim()
             let close = (try rest[1..rest.len()].find("\"")).ok() ?? 0
