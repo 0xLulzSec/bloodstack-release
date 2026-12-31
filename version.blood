@@ -150,10 +150,15 @@ priv fn compare_prerelease(a: str, b: str) -> i64 {
             let ln = is_numeric_ident(left[i])
             let rn = is_numeric_ident(right[i])
             if ln && rn {
-                let lv = std.num.parse_u64(left[i]) ?? 0
-                let rv = std.num.parse_u64(right[i]) ?? 0
-                if lv < rv { return -1 }
-                return 1
+                // Numeric identifiers have no leading zeros, so
+                // length-then-lexical is exact at any magnitude
+                // (parse_u64 overflowed huge identifiers to 0 and
+                // broke antisymmetry).
+                if left[i].len() != right[i].len() {
+                    if left[i].len() < right[i].len() { return -1 }
+                    return 1
+                }
+                return str_compare(left[i], right[i])
             }
             if ln { return -1 }
             if rn { return 1 }
@@ -370,6 +375,14 @@ pub fn next_version(current: str, commits: Vec<str>) -> Result<str, str> {
     }
     let level: u64 = 0
     for message in commits {
+        // A BREAKING CHANGE footer counts even when the subject is
+        // not conventional; dropping it under-bumps the release.
+        if message.contains("\nBREAKING CHANGE:")
+            || message.contains("\nBREAKING-CHANGE:")
+            || message.starts_with("BREAKING CHANGE:")
+            || message.starts_with("BREAKING-CHANGE:") {
+            level = 3
+        }
         let parsed = parse_conventional_commit(message)
         match parsed {
             .Ok(commit) => {
@@ -543,8 +556,20 @@ pub fn changelog_versions(text: str) -> Vec<str> {
             let close = (try trimmed.find("]")).ok()
             if close is .Some(at) && at > 4 {
                 let version = trimmed[4..at].clone()
-                if version != "Unreleased" && is_valid_semver(version) {
-                    out.push(version)
+                if version != "Unreleased" {
+                    match parse_semver(version) {
+                        .Ok(v) => {
+                            // Normalize v-prefix and build metadata so
+                            // [v1.2.0], [1.2.0+build] and 1.2.0 are
+                            // one released version, not three.
+                            let core = "${v.major}.${v.minor}.${v.patch}"
+                            if !v.prerelease.is_empty() {
+                                core.push("-${v.prerelease}")
+                            }
+                            out.push(core)
+                        },
+                        .Err(_) => {},
+                    }
                 }
             }
         }
@@ -563,7 +588,11 @@ pub fn changelog_insert(existing: str, version: str, date: str, entries: Vec<Cha
         .Err(m) => return .Err(m),
     }
     let wanted = match parse_semver(version) {
-        .Ok(v) => format_semver(v),
+        .Ok(v) => {
+            let core = "${v.major}.${v.minor}.${v.patch}"
+            if !v.prerelease.is_empty() { core.push("-${v.prerelease}") }
+            core
+        },
         .Err(m) => return .Err(m),
     }
     for released in changelog_versions(existing) {
@@ -577,13 +606,16 @@ pub fn changelog_insert(existing: str, version: str, date: str, entries: Vec<Cha
     let lines = existing.lines()
     let insert_at = lines.len()
     let in_unreleased = false
+    let unreleased_at = lines.len()
     let i: u64 = 0
     loop {
         if i >= lines.len() { break }
         let trimmed = lines[i].trim()
-        if trimmed.starts_with("## [Unreleased]") {
+        if trimmed == "## [Unreleased]" || trimmed == "## Unreleased" {
             in_unreleased = true
-        } else if trimmed.starts_with("## [") {
+            unreleased_at = i
+        } else if trimmed.starts_with("## [") || trimmed.starts_with("## v")
+            || (trimmed.starts_with("## ") && in_unreleased) {
             insert_at = i
             break
         }
@@ -601,10 +633,18 @@ pub fn changelog_insert(existing: str, version: str, date: str, entries: Vec<Cha
     i = 0
     loop {
         if i >= insert_at { break }
+        // The Unreleased body is released into the new section
+        // (callers pass those entries); keeping it would duplicate
+        // every entry under Unreleased forever. Heading stays, empty.
+        if in_unreleased && i > unreleased_at && i < insert_at {
+            i = i + 1
+            continue
+        }
         out.push(lines[i])
         out.push("\n")
         i = i + 1
     }
+    i = insert_at
     if !out.ends_with("\n\n") { out.push("\n") }
     out.push(section)
     out.push("\n")
@@ -628,11 +668,20 @@ pub fn package_version(package_text: str) -> Result<str, str> {
         let trimmed = line.trim()
         if trimmed.starts_with("version:") {
             let rest = trimmed[8..trimmed.len()].trim()
-            if rest.len() < 2 || !rest.starts_with("\"")
-                || !rest.ends_with("\"") {
+            if rest.len() < 2 || !rest.starts_with("\"") {
                 return .Err("package version line is malformed: ${line}")
             }
-            found = rest[1..rest.len() - 1].clone()
+            let close = (try rest[1..rest.len()].find("\"")).ok()
+            if close is .None {
+                return .Err("package version line is malformed: ${line}")
+            }
+            let at = (close ?? 0) + 1
+            let suffix = rest[at + 1..rest.len()].trim()
+            if !suffix.is_empty() && suffix != ","
+                && !suffix.starts_with("//") && !suffix.starts_with(", //") {
+                return .Err("package version line is malformed: ${line}")
+            }
+            found = rest[1..at].clone()
             count = count + 1
         }
     }
@@ -661,7 +710,10 @@ pub fn set_package_version(package_text: str, new_version: str) -> Result<str, s
         if trimmed.starts_with("version:") {
             let indent_len = line.len() - line.trim().len()
             let indent = line[0..indent_len].clone()
-            out.push("${indent}version: \"${wanted}\"\n")
+            let rest = trimmed[8..trimmed.len()].trim()
+            let close = (try rest[1..rest.len()].find("\"")).ok() ?? 0
+            let suffix = rest[close + 2..rest.len()].clone()
+            out.push("${indent}version: \"${wanted}\"${suffix}\n")
         } else {
             out.push(line)
             out.push("\n")

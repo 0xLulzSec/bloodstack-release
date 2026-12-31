@@ -27,6 +27,10 @@ namespace bloodstack_release
 
 // ---------- shared primitives ----------
 
+// Single source for the tool version stamped into SBOMs. The local
+// release gate fails if this drifts from package.blood.
+pub const TOOL_VERSION: str = "0.1.0"
+
 pub fn bytes_of(s: str) -> Vec<u8> {
     std.bytes.of_str(s)
 }
@@ -642,6 +646,56 @@ priv fn license_error(license: str) -> str {
         i = i + 1
     }
     if depth != 0 { return "license expression is malformed: ${license}" }
+    // Token grammar: operand (operator operand)*, operands are known
+    // SPDX ids (or LicenseRef-*), WITH takes an exception id. This
+    // rejects "Foo Bar", "MIT AND", "AND MIT", "MIT MIT".
+    let known = [
+        "MIT", "MIT-0", "Apache-2.0", "BSD-1-Clause", "BSD-2-Clause",
+        "BSD-3-Clause", "ISC", "Zlib", "BSL-1.0", "Unlicense", "0BSD",
+        "CC0-1.0", "MPL-2.0", "EPL-1.0", "EPL-2.0", "EUPL-1.2",
+        "GPL-2.0-only", "GPL-2.0-or-later", "GPL-3.0-only",
+        "GPL-3.0-or-later", "LGPL-2.0-only", "LGPL-2.0-or-later",
+        "LGPL-2.1-only", "LGPL-2.1-or-later", "LGPL-3.0-only",
+        "LGPL-3.0-or-later", "AGPL-3.0-only", "AGPL-3.0-or-later",
+        "Artistic-2.0", "Python-2.0", "PostgreSQL", "Unicode-DFS-2016",
+        "NOASSERTION", "NONE",
+    ]
+    let spaced = license.replace("(", " ( ").replace(")", " ) ")
+    let expect_operand = true
+    let after_with = false
+    let saw_token = false
+    for token in spaced.split(" ") {
+        if token.is_empty() { continue }
+        saw_token = true
+        if token == "(" {
+            if !expect_operand { return "license expression is malformed: ${license}" }
+        } else if token == ")" {
+            if expect_operand { return "license expression is malformed: ${license}" }
+        } else if token == "AND" || token == "OR" {
+            if expect_operand { return "license expression is malformed: ${license}" }
+            expect_operand = true
+        } else if token == "WITH" {
+            if expect_operand || after_with { return "license expression is malformed: ${license}" }
+            expect_operand = true
+            after_with = true
+        } else {
+            if !expect_operand { return "license expression is malformed: ${license}" }
+            if after_with {
+                after_with = false
+            } else {
+                let bare = if token.ends_with("+") {
+                    token[0..token.len() - 1].clone()
+                } else { token.clone() }
+                let ok_id = bare.starts_with("LicenseRef-") && bare.len() > 11
+                for id in known { if id == bare { ok_id = true } }
+                if !ok_id { return "license is not a known SPDX id: ${token}" }
+            }
+            expect_operand = false
+        }
+    }
+    if !saw_token || expect_operand {
+        return "license expression is malformed: ${license}"
+    }
     ""
 }
 
@@ -715,6 +769,12 @@ priv fn sbom_error(sbom: Sbom) -> str {
         }
     }
     if sbom.components.len() > 10000 { return "too many components" }
+    let root_ref = component_ref(Component.new(sbom.name, sbom.version))
+    for c in sbom.components {
+        if component_ref(c) == root_ref {
+            return "component collides with the SBOM root: ${root_ref}"
+        }
+    }
     let i: u64 = 0
     loop {
         if i >= sbom.components.len() { break }
@@ -786,7 +846,7 @@ pub fn sbom_cyclonedx_json(sbom: Sbom) -> Result<str, str> {
     out.push("  \"version\": 1,\n")
     out.push("  \"metadata\": {\n")
     out.push("    \"timestamp\": ${json_str(sbom.timestamp)},\n")
-    out.push("    \"tools\": [{\"vendor\": \"bloodstack\", \"name\": \"bloodstack-release\", \"version\": \"0.1.0\"}],\n")
+    out.push("    \"tools\": [{\"vendor\": \"bloodstack\", \"name\": \"bloodstack-release\", \"version\": \"${TOOL_VERSION}\"}],\n")
     out.push("    \"component\": {\n")
     out.push("      \"type\": \"application\",\n")
     out.push("      \"bom-ref\": ${json_str(component_ref(Component.new(sbom.name, sbom.version)))},\n")
@@ -866,7 +926,13 @@ priv fn spdx_namespace(sbom: Sbom) -> str {
     if !sbom.document_namespace.is_empty() {
         return sbom.document_namespace.clone()
     }
-    "https://spdx.org/spdxdocs/${spdx_id_part(sbom.name)}-${spdx_id_part(sbom.version)}"
+    // Content-addressed default: two different SBOMs never share a
+    // namespace just for sharing name+version.
+    let material = "${sbom.name}|${sbom.version}|${sbom.timestamp}"
+    for c in sbom.components {
+        material.push("|${component_ref(c)}:${c.sha256}:${c.license}")
+    }
+    "https://spdx.org/spdxdocs/${spdx_id_part(sbom.name)}-${spdx_id_part(sbom.version)}-${sha256_hex_str(material)[0..16]}"
 }
 
 // SPDX 2.3 JSON. Each component becomes a package with
@@ -889,7 +955,7 @@ pub fn sbom_spdx_json(sbom: Sbom) -> Result<str, str> {
     out.push("  \"documentNamespace\": ${json_str(spdx_namespace(sbom))},\n")
     out.push("  \"creationInfo\": {\n")
     out.push("    \"created\": ${json_str(sbom.timestamp)},\n")
-    out.push("    \"creators\": [\"Tool: bloodstack-release-0.1.0\"]\n")
+    out.push("    \"creators\": [\"Tool: bloodstack-release-${TOOL_VERSION}\"]\n")
     out.push("  },\n")
     out.push("  \"packages\": [\n")
     out.push("    {\n")

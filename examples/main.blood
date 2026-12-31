@@ -1,0 +1,125 @@
+namespace bloodstack_release
+
+// Runnable example: a miniature release pipeline. Checksums for two
+// artifacts, verification, both SBOM formats, an SLSA provenance
+// statement wrapped in a DSSE envelope (demo signature only — a
+// real builder signs dsse_pae() output with its own key), a version
+// bump from conventional commits, and a changelog insertion.
+// Run with: blood run
+pub fn main() needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let artifacts: Vec<Artifact> = [
+        Artifact.new("dist/app-1.3.0.tar.gz", bytes_of("fake tarball bytes")),
+        Artifact.new("dist/app-1.3.0.zip", bytes_of("fake zip bytes")),
+    ]
+    let manifest = match checksums_manifest(artifacts) {
+        .Ok(v) => v,
+        .Err(m) => {
+            std.sys.Stdio.write_out("manifest failed: ${m}\n")?
+            return
+        },
+    }
+    std.sys.Stdio.write_out("checksums (sha256 ${manifest_sha256(manifest)}):\n${manifest}\n")?
+    let report = match verify_checksums(manifest, artifacts) {
+        .Ok(v) => v,
+        .Err(m) => {
+            std.sys.Stdio.write_out("verify failed: ${m}\n")?
+            return
+        },
+    }
+    std.sys.Stdio.write_out("verify ok: ${report.ok}, matched: ${report.matched.len()}\n\n")?
+
+    let sbom = Sbom.new("app", "1.3.0", "2026-12-31T00:00:00Z")
+    let lib = Component.new("libfoo", "2.0.1")
+    lib.purl = "pkg:generic/libfoo@2.0.1"
+    lib.license = "MIT"
+    lib.supplier = "Example Inc"
+    lib.sha256 = sha256_hex_str("libfoo artifact")
+    sbom.components = [lib]
+    match validate_sbom(sbom) {
+        .Ok(_) => {},
+        .Err(m) => std.sys.Stdio.write_out("sbom invalid: ${m}\n")?,
+    }
+    match sbom_cyclonedx_json(sbom) {
+        .Ok(v) => std.sys.Stdio.write_out("CycloneDX SBOM:\n${v}\n")?,
+        .Err(m) => std.sys.Stdio.write_out("sbom failed: ${m}\n")?,
+    }
+    match sbom_spdx_json(sbom) {
+        .Ok(v) => std.sys.Stdio.write_out("SPDX SBOM:\n${v}\n")?,
+        .Err(m) => std.sys.Stdio.write_out("sbom failed: ${m}\n")?,
+    }
+
+    let provenance = Provenance.new(
+        "https://builder.example.com/bloodstack-release/v1",
+        "https://example.com/buildtypes/blood/v1",
+    )
+    provenance.subjects = match provenance_subjects(artifacts) {
+        .Ok(v) => v,
+        .Err(m) => {
+            std.sys.Stdio.write_out("subjects failed: ${m}\n")?
+            return
+        },
+    }
+    provenance.invocation_id = "build-2026-12-31-001"
+    provenance.started_on = "2026-12-31T00:00:00Z"
+    provenance.finished_on = "2026-12-31T00:02:30Z"
+    provenance.source_uri = "git+https://github.com/example/app"
+    provenance.source_git_commit = "0123456789abcdef0123456789abcdef01234567"
+    provenance.parameters = [NameValue.new("target", "release")]
+    provenance.materials = [Material.new("https://example.com/toolchain.tar.gz", sha256_hex_str("toolchain"))]
+    match validate_provenance(provenance) {
+        .Ok(_) => {},
+        .Err(m) => std.sys.Stdio.write_out("provenance invalid: ${m}\n")?,
+    }
+    match provenance_statement_json(provenance) {
+        .Ok(v) => std.sys.Stdio.write_out("SLSA provenance statement:\n${v}\n")?,
+        .Err(m) => std.sys.Stdio.write_out("provenance failed: ${m}\n")?,
+    }
+    match provenance_statement_json(provenance) {
+        .Ok(statement) => {
+            let pae = dsse_pae(DSSE_PAYLOAD_TYPE, bytes_of(statement))
+            std.sys.Stdio.write_out("sign these PAE bytes (${pae.len()} bytes) with the builder key\n\n")?
+        },
+        .Err(_) => {},
+    }
+    let demo_sig = DsseSignature.new(
+        "demo-key",
+        base64_encode(bytes_of("demo-signature-not-a-real-signature")),
+    )
+    match provenance_envelope_json(provenance, [demo_sig]) {
+        .Ok(v) => std.sys.Stdio.write_out("DSSE envelope (demo signature):\n${v}\n")?,
+        .Err(m) => std.sys.Stdio.write_out("envelope failed: ${m}\n")?,
+    }
+
+    let commits: Vec<str> = [
+        "feat(cli): add --json output",
+        "fix: stop dropping the last manifest line",
+        "docs: refresh the release guide",
+    ]
+    let next = match next_version("1.2.0", commits) {
+        .Ok(v) => v,
+        .Err(m) => {
+            std.sys.Stdio.write_out("next version failed: ${m}\n")?
+            return
+        },
+    }
+    std.sys.Stdio.write_out("next version after ${commits.len()} commits: ${next}\n\n")?
+    let existing = "# Changelog\n\n## [Unreleased]\n\n## [1.2.0] - 2026-12-01\n\n### Added\n\n- First release.\n"
+    let entries = changelog_entries_from_commits(commits)
+    entries.push(ChangeEntry.new("Security", "Rotate the release signing key."))
+    match compare_semver(next, "1.2.0") {
+        .Ok(cmp) => std.sys.Stdio.write_out("compare ${next} vs 1.2.0: ${cmp}\n")?,
+        .Err(_) => {},
+    }
+    match semver_is_prerelease(next) {
+        .Ok(pre) => std.sys.Stdio.write_out("${next} is a prerelease: ${pre}\n\n")?,
+        .Err(_) => {},
+    }
+    match bump_package_text("Package {\n    name: \"app\"\n    version: \"1.2.0\"\n}\n", "minor") {
+        .Ok(text) => std.sys.Stdio.write_out("bumped package.blood:\n${text}\n")?,
+        .Err(_) => {},
+    }
+    match changelog_insert(existing, next, "2026-12-31", entries) {
+        .Ok(v) => std.sys.Stdio.write_out("changelog:\n${v}")?,
+        .Err(m) => std.sys.Stdio.write_out("changelog failed: ${m}\n")?,
+    }
+}

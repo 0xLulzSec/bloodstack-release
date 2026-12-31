@@ -244,6 +244,27 @@ pub fn validate_provenance(p: Provenance) -> Result<(), str> {
     if e.is_empty() { .Ok(()) } else { .Err(e) }
 }
 
+// Release-mode provenance: stricter than the general statement.
+// Source must be pinned to a git commit and every material must
+// carry a digest (sha256 or git commit); an unpinned URI alone
+// proves nothing about what actually went into the release.
+pub fn validate_provenance_release(p: Provenance) -> Result<(), str> {
+    let e = provenance_error(p)
+    if !e.is_empty() { return .Err(e) }
+    if p.source_uri.is_empty() {
+        return .Err("release provenance requires a source_uri")
+    }
+    if p.source_git_commit.is_empty() {
+        return .Err("release provenance requires source_git_commit pinning")
+    }
+    for m in p.materials {
+        if m.sha256.is_empty() && m.git_commit.is_empty() {
+            return .Err("release material has no digest pin: ${m.uri}")
+        }
+    }
+    .Ok(())
+}
+
 priv fn digest_json(sha256: str, git_commit: str) -> str {
     let out = ""
     out.push("{")
@@ -476,13 +497,25 @@ pub fn dsse_envelope_json(payload: Vec<u8>, payload_type: str, signatures: Vec<D
     if payload.is_empty() { return .Err("payload is empty") }
     if signatures.is_empty() { return .Err("at least one signature is required") }
     if signatures.len() > 64 { return .Err("too many signatures") }
+    let seen_keys = Vec.new<str>()
     for sig in signatures {
-        if sig.key_id.len() > 256 || has_control(sig.key_id) {
+        if sig.key_id.is_empty() || sig.key_id.len() > 256 || has_control(sig.key_id) {
             return .Err("signature key_id is malformed")
         }
+        if seen_keys.contains(sig.key_id) {
+            return .Err("duplicate signature key_id: ${sig.key_id}")
+        }
+        seen_keys.push(sig.key_id.clone())
         let decoded = base64_decode(sig.signature_b64)
         match decoded {
-            .Ok(_) => {},
+            .Ok(bytes) => {
+                // No real signature scheme in use is under 32 bytes
+                // (Ed25519/ECDSA-P256 are 64, RSA far larger); a
+                // 1-byte "signature" must not package as an envelope.
+                if bytes.len() < 32 || bytes.len() > 4096 {
+                    return .Err("signature length is implausible: ${bytes.len()} bytes")
+                }
+            },
             .Err(m) => return .Err("signature is not valid base64: ${m}"),
         }
     }

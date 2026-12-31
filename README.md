@@ -110,7 +110,7 @@ insertion — and run it with `blood run`.
 
 ```bash
 blood test    # 24 tests
-blood run     # miniature release pipeline demo
+cd examples && blood run     # miniature release pipeline demo
 blood lint
 ```
 

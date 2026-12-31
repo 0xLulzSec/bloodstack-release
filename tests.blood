@@ -148,7 +148,7 @@ test "spdx sbom structure" {
     assert json_is_valid(json)
     assert json.contains("\"spdxVersion\": \"SPDX-2.3\"")
     assert json.contains("\"dataLicense\": \"CC0-1.0\"")
-    assert json.contains("\"documentNamespace\": \"https://spdx.org/spdxdocs/app-1.3.0\"")
+    assert json.contains("\"documentNamespace\": \"https://spdx.org/spdxdocs/app-1.3.0-")
     assert json.contains("\"algorithm\": \"SHA256\"")
     assert json.contains("\"referenceLocator\": \"pkg:generic/alpha@2.0.1\"")
     assert json.contains("\"supplier\": \"Organization: Example Inc\"")
@@ -275,7 +275,7 @@ test "dsse pae and envelope" {
     let pae_text = std.bytes.Bytes.new()
     pae_text.push_bytes(pae)
     assert (pae_text.to_str() ?? "") == "DSSEv1 28 application/vnd.in-toto+json 2 {}"
-    let sig = DsseSignature.new("key-1", base64_encode(bytes_of("signature-bytes")))
+    let sig = DsseSignature.new("key-1", base64_encode(bytes_of("signature-bytes-signature-bytes-signature-bytes-signature-bytes!")))
     let envelope = ok_str(provenance_envelope_json(provenance_fixture(), [sig]))
     assert json_is_valid(envelope)
     assert envelope.contains("\"payloadType\": \"application/vnd.in-toto+json\"")
@@ -450,4 +450,91 @@ test "package version read, set, and bump" {
     assert set_package_version(pkg, "not-a-version") is .Err(_)
     let twice = "version: \"1.0.0\"\nversion: \"2.0.0\"\n"
     assert package_version(twice) is .Err(_)
+}
+
+// ---------- negative tests: deploy/release hardening ----------
+
+test "negative: dsse envelope refuses empty dup and tiny signatures" {
+    let good = base64_encode(bytes_of("signature-bytes-signature-bytes-signature-bytes-signature-bytes!"))
+    assert dsse_envelope_json(bytes_of("{}"), "", [DsseSignature.new("", good)]) is .Err(_)
+    assert dsse_envelope_json(bytes_of("{}"), "", [DsseSignature.new("k", good), DsseSignature.new("k", good)]) is .Err(_)
+    assert dsse_envelope_json(bytes_of("{}"), "", [DsseSignature.new("k", base64_encode(bytes_of("x")))]) is .Err(_)
+    assert dsse_envelope_json(bytes_of("{}"), "", [DsseSignature.new("k", good)]) is .Ok(_)
+}
+
+test "negative: release provenance requires digest pins" {
+    assert validate_provenance_release(provenance_fixture()) is .Ok(_)
+    let unpinned = provenance_fixture()
+    unpinned.materials = [Material.new("https://example.com/toolchain.tar.gz", "")]
+    assert validate_provenance_release(unpinned) is .Err(_)
+    let no_commit = provenance_fixture()
+    no_commit.source_git_commit = ""
+    assert validate_provenance_release(no_commit) is .Err(_)
+    let no_source = provenance_fixture()
+    no_source.source_uri = ""
+    no_source.source_git_commit = ""
+    assert validate_provenance_release(no_source) is .Err(_)
+}
+
+test "negative: sbom root collision and nonsense licenses" {
+    let root = sbom_fixture()
+    root.components = [Component.new("app", "1.3.0")]
+    assert sbom_cyclonedx_json(root) is .Err(_)
+    assert sbom_spdx_json(root) is .Err(_)
+    for license in ["Foo Bar", "MIT AND", "AND MIT", "MIT MIT", "MIT OR (Apache-2.0"] {
+        let bad = sbom_fixture()
+        let c = Component.new("x", "1.0.0")
+        c.license = license.clone()
+        bad.components = [c]
+        assert sbom_cyclonedx_json(bad) is .Err(_)
+    }
+    let ok = sbom_fixture()
+    let c2 = Component.new("x", "1.0.0")
+    c2.license = "(MIT OR Apache-2.0) AND BSD-3-Clause"
+    ok.components = [c2]
+    assert sbom_cyclonedx_json(ok) is .Ok(_)
+}
+
+test "negative: spdx default namespace is content addressed" {
+    let a = Sbom.new("app", "1.0.0", "2026-01-01T00:00:00Z")
+    let b = Sbom.new("app", "1.0.0", "2026-01-01T00:00:00Z")
+    b.components = [Component.new("x", "1.0.0")]
+    assert ok_str(sbom_spdx_json(a)) != ok_str(sbom_spdx_json(b))
+    assert ok_str(sbom_cyclonedx_json(a)).contains(TOOL_VERSION)
+}
+
+test "negative: breaking footer in non conventional commit bumps" {
+    assert next_version("1.2.3", ["random subject\n\nBREAKING CHANGE: api gone"]) is .Ok("2.0.0")
+    assert next_version("0.2.3", ["random subject\n\nBREAKING-CHANGE: api gone"]) is .Ok("0.3.0")
+}
+
+test "negative: changelog duplicates normalized and unreleased moved" {
+    let entries: Vec<ChangeEntry> = [ChangeEntry.new("Added", "New thing.")]
+    let existing = "# Changelog\n\n## Unreleased\n\n### Added\n\n- New thing.\n\n## [v1.2.0] - 2026-12-01\n\n- First.\n"
+    assert changelog_insert(existing, "1.2.0", "2026-12-31", entries) is .Err(_)
+    assert changelog_insert(existing, "1.2.0+build.9", "2026-12-31", entries) is .Err(_)
+    let updated = ok_str(changelog_insert(existing, "1.3.0", "2026-12-31", entries))
+    let unreleased_at = (try updated.find("## Unreleased")).ok() ?? 0
+    let new_at = (try updated.find("## [1.3.0]")).ok() ?? 0
+    assert unreleased_at < new_at
+    // Entry appears once (in the release), not duplicated in Unreleased.
+    let first = (try updated.find("- New thing.")).ok() ?? 0
+    assert first > new_at
+}
+
+test "negative: huge prerelease compare is antisymmetric" {
+    let a = "1.0.0-999999999999999999999999999999"
+    let b = "1.0.0-1000000000000000000000000000000"
+    assert compare_semver(a, b) is .Ok(-1)
+    assert compare_semver(b, a) is .Ok(1)
+    assert compare_semver(a, a) is .Ok(0)
+}
+
+test "negative: package version trailing comment preserved" {
+    let pkg = "Package {\n    name: \"demo\"\n    version: \"1.2.3\" // pinned\n}\n"
+    assert package_version(pkg) is .Ok("1.2.3")
+    let bumped = ok_str(bump_package_text(pkg, "patch"))
+    assert bumped.contains("version: \"1.2.4\" // pinned")
+    let bad = "version: \"1.2.3\" junk\n"
+    assert package_version(bad) is .Err(_)
 }
