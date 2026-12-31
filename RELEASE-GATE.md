@@ -53,6 +53,11 @@ run by the local gate work:
 
 ## Honest remaining limits
 
+- The credential scan (provenance parameters, invocation ids,
+  URIs) is a normalization-aware heuristic — decoding,
+  unwrapping, query/assignment and Basic-auth detection — not
+  a proof that a value carries no secret.
+
 - This package packages DSSE envelopes; it does not sign and does
   not verify signatures. Envelope validation now refuses empty or
   duplicate key ids and implausibly short signatures, and

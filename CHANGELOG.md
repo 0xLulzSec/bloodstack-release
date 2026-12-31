@@ -33,6 +33,27 @@ The format follows Keep a Changelog, and versions follow semantic versioning.
   without overflow downgrade; `package_version` ignores version
   lines inside string literals, comments, and nested blocks;
   DSSE envelopes accept only the in-toto payload type.
+- Differential r2 hardening, fail-closed (breaking for inputs
+  that previously slipped through): checksum artifact names
+  refuse invisible/format characters (BOM, zero-width, word
+  joiner, bidi overrides, exotic spaces); SBOM licenses refuse
+  `NOASSERTION`/`NONE` inside expressions (standalone only),
+  degenerate `LicenseRef-` idstrings, redundant parentheses,
+  and nesting deeper than 16; changelog entries refuse
+  reference-style links and link-definition entries, and
+  insertion refuses pre-planted definitions for the new
+  version/`Unreleased`, duplicate or unsafe-scheme definitions,
+  and shortcut references through pre-existing definitions;
+  the provenance credential scan normalizes before judging
+  (percent/unicode/entity decoding, zero-width stripping,
+  homoglyph folding, separator-split prefixes, base64/hex
+  unwrapping, query/assignment pairs, `Authorization: Basic`),
+  covering encoded parameter values, invocation ids, encoded
+  sensitive query keys, and encoded builder-id query/fragment,
+  and no longer traps on non-ASCII values. Provenance material
+  sorting was probed at every size/order and renders each
+  material exactly once (regression test added; no duplication
+  reproduced).
 
 ### Added
 
@@ -65,5 +86,11 @@ The format follows Keep a Changelog, and versions follow semantic versioning.
 - SLSA Provenance v1 statements (in-toto Statement v1) with subjects, external parameters, resolved dependencies including source git commit, and builder/invocation metadata; DSSE pre-authentication encoding and envelope packaging for caller-held signing keys.
 - Strict SemVer 2.0.0 parsing, precedence comparison, and version bumping with prerelease labels and release-in-place semantics.
 - Conventional commit parsing and next-version derivation, Keep a Changelog section generation and insertion, and `package.blood` version reading, rewriting, and bumping.
+
+- `compare_semver_total` / `compare_semver_total_values`: an
+  additive total order that breaks SemVer precedence ties by
+  build metadata (no build first, then identifier-wise) for
+  deterministic sorting/deduplication. `compare_semver`
+  precedence is unchanged.
 
 Tested with Blood toolchain 0.0.28.

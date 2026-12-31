@@ -214,7 +214,11 @@ priv fn builder_uri_error(uri: str) -> str {
     if !ascii_lower(uri).starts_with("https://") {
         return "must be an https URI: ${uri}"
     }
-    if uri.contains("?") || uri.contains("#") {
+    // Encoded separators count too: "%3ftoken=..." is a query
+    // once any consumer decodes the path.
+    let decoded = cred_normalize(uri)
+    if uri.contains("?") || uri.contains("#")
+        || decoded.contains("?") || decoded.contains("#") {
         return "must not carry a query or fragment: ${uri}"
     }
     ""
@@ -282,7 +286,8 @@ priv fn provenance_error(p: Provenance) -> str {
         e = parameter_name_error(param.name)
         if !e.is_empty() { return e }
         // External parameters are rendered into the signed
-        // statement: a token parameter publishes the token.
+        // statement: a token parameter publishes the token,
+        // encoded or not (the value scan normalizes first).
         if looks_secret_name(param.name) {
             return "parameter name looks like a secret; parameters are published in the statement: ${param.name}"
         }

@@ -200,6 +200,80 @@ pub fn compare_semver(a: str, b: str) -> Result<i64, str> {
     .Ok(compare_semver_values(left, right))
 }
 
+// Build-metadata identifier comparison for the total order:
+// numeric identifiers compare by magnitude (leading zeros are
+// legal in build metadata, so strip them before length/lexical),
+// numeric sorts before alphanumeric, alphanumeric is ASCII order,
+// and a shorter identifier list sorts first on a common prefix.
+priv fn compare_build_ident(a: str, b: str) -> i64 {
+    let an = is_numeric_ident(a)
+    let bn = is_numeric_ident(b)
+    if an && bn {
+        let aa = a.clone()
+        loop {
+            if aa.len() <= 1 || aa.byte(0) != 48 { break }
+            aa = aa[1..aa.len()].clone()
+        }
+        let bb = b.clone()
+        loop {
+            if bb.len() <= 1 || bb.byte(0) != 48 { break }
+            bb = bb[1..bb.len()].clone()
+        }
+        if aa.len() != bb.len() {
+            if aa.len() < bb.len() { return -1 }
+            return 1
+        }
+        return str_compare(aa, bb)
+    }
+    if an { return -1 }
+    if bn { return 1 }
+    str_compare(a, b)
+}
+
+priv fn compare_build_metadata(a: str, b: str) -> i64 {
+    if a.is_empty() && b.is_empty() { return 0 }
+    if a.is_empty() { return -1 }
+    if b.is_empty() { return 1 }
+    let left = a.split(".")
+    let right = b.split(".")
+    let n = if left.len() < right.len() { left.len() } else { right.len() }
+    let i: u64 = 0
+    loop {
+        if i >= n { break }
+        let c = compare_build_ident(left[i], right[i])
+        if c != 0 { return c }
+        i = i + 1
+    }
+    if left.len() < right.len() { return -1 }
+    if left.len() > right.len() { return 1 }
+    0
+}
+
+// Total order over versions, additive to SemVer precedence:
+// compare_semver keeps the spec rule (build metadata ignored, so
+// 1.0.0+aaa and 1.0.0+zzz have equal precedence), while this
+// breaks precedence ties by build metadata (no build first, then
+// identifier-wise) so sorting and deduplication are deterministic
+// instead of input-order dependent. It is NOT precedence: do not
+// use it to decide which release is newer.
+pub fn compare_semver_total_values(a: SemVer, b: SemVer) -> i64 {
+    let c = compare_semver_values(a, b)
+    if c != 0 { return c }
+    compare_build_metadata(a.build_metadata, b.build_metadata)
+}
+
+pub fn compare_semver_total(a: str, b: str) -> Result<i64, str> {
+    let left = match parse_semver(a) {
+        .Ok(v) => v,
+        .Err(m) => return .Err(m),
+    }
+    let right = match parse_semver(b) {
+        .Ok(v) => v,
+        .Err(m) => return .Err(m),
+    }
+    .Ok(compare_semver_total_values(left, right))
+}
+
 // Increment a numeric identifier of any magnitude as a string:
 // parse_u64 overflowed huge identifiers to 0, so bumping
 // alpha.99999999999999999999999 downgraded it to alpha.1.
@@ -536,6 +610,129 @@ pub fn changelog_entries_from_commits(commits: Vec<str>) -> Vec<ChangeEntry> {
     out
 }
 
+// Markdown link labels compare case-insensitively with internal
+// whitespace collapsed: "[Click  Here]" and "[click here]" are
+// the same reference.
+priv fn normalized_link_label(label: str) -> str {
+    let lower = ascii_lower(label.trim())
+    let buf = std.bytes.Bytes.new()
+    let pending_space = false
+    let wrote = false
+    let i: u64 = 0
+    loop {
+        if i >= lower.len() { break }
+        let b = lower.byte(i)
+        if b == 32 || b == 9 {
+            pending_space = true
+        } else {
+            if pending_space && wrote { buf.push_byte(32) }
+            pending_space = false
+            wrote = true
+            buf.push_byte(b)
+        }
+        i = i + 1
+    }
+    buf.to_str() ?? ""
+}
+
+// A link reference definition line "[label]: dest" outside a
+// code fence, returned as "label\ndest" (normalized label), or
+// "" when the line is not a definition. Footnote definitions
+// ("[^1]: note text") return the label with an empty dest:
+// their body is prose, not a link target.
+priv fn link_definition(trimmed: str) -> str {
+    if !trimmed.starts_with("[") { return "" }
+    let close = (try trimmed.find("]:")).ok()
+    if close is .None { return "" }
+    let at = close ?? 0
+    if at <= 1 { return "" }
+    let label = trimmed[1..at].clone()
+    if label.contains("[") || label.contains("]") { return "" }
+    let normalized = normalized_link_label(label)
+    if normalized.is_empty() { return "" }
+    if normalized.starts_with("^") { return "${normalized}\n" }
+    let rest = trimmed[at + 2..trimmed.len()].trim().clone()
+    if rest.is_empty() { return "${normalized}\n" }
+    let dest = rest.split(" ")[0].split("\t")[0].trim().clone()
+    let bare = if dest.starts_with("<") && dest.ends_with(">")
+        && dest.len() > 2 {
+        dest[1..dest.len() - 1].clone()
+    } else {
+        dest.clone()
+    }
+    "${normalized}\n${bare}"
+}
+
+priv fn link_dest_ok(dest: str) -> bool {
+    if dest.is_empty() { return false }
+    let lower = ascii_lower(dest)
+    if lower.starts_with("//") { return false }
+    if lower.starts_with("https://") || lower.starts_with("http://")
+        || lower.starts_with("mailto:") {
+        return true
+    }
+    // Relative destinations carry no scheme: a ":" before any
+    // "/", "?", or "#" is a scheme, and only the three above pass.
+    let i: u64 = 0
+    loop {
+        if i >= lower.len() { break }
+        let b = lower.byte(i)
+        if b == 58 { return false }
+        if b == 47 || b == 63 || b == 35 { break }
+        i = i + 1
+    }
+    true
+}
+
+// Characters that let one rendered line masquerade as two, or a
+// heading hide from an ASCII scan: unicode line/paragraph
+// separators, NEL, zero-width space, BOM, bidi controls, and
+// word joiners. (ZWNJ/ZWJ stay legal: real scripts and emoji
+// need them.)
+priv fn has_heading_spoof(s: str) -> bool {
+    let i: u64 = 0
+    loop {
+        if i >= s.len() { break }
+        let b = s.byte(i)
+        if b < 128 {
+            i = i + 1
+            continue
+        }
+        let need: u64 = if b >= 240 { 4 } else if b >= 224 { 3 }
+            else if b >= 192 { 2 } else { 1 }
+        if i + need > s.len() { return true }
+        let cp: u64 = if need == 2 {
+            (b - 192).to_u64() * 64 + (s.byte(i + 1) - 128).to_u64()
+        } else if need == 3 {
+            (b - 224).to_u64() * 4096
+                + (s.byte(i + 1) - 128).to_u64() * 64
+                + (s.byte(i + 2) - 128).to_u64()
+        } else if need == 4 {
+            (b - 240).to_u64() * 262144
+                + (s.byte(i + 1) - 128).to_u64() * 4096
+                + (s.byte(i + 2) - 128).to_u64() * 64
+                + (s.byte(i + 3) - 128).to_u64()
+        } else { b.to_u64() }
+        if cp == 133 || cp == 8203 || cp == 8232 || cp == 8233
+            || (cp >= 8234 && cp <= 8238)
+            || (cp >= 8288 && cp <= 8292) || cp == 65279 {
+            return true
+        }
+        i = i + need
+    }
+    false
+}
+
+// Heading skeleton: format characters dropped, exotic spaces
+// and fullwidth/homoglyph letters folded, whitespace collapsed,
+// lowercased. "##\u{a0}[9.9.9]", "## \u{200b}[9.9.9]",
+// fullwidth hashes, and tab/multi-space ATX headings all have
+// the skeleton of a release heading while evading an ASCII
+// "## [" scan.
+priv fn heading_skeleton(trimmed: str) -> str {
+    normalized_link_label(cred_strip_format(trimmed))
+}
+
 priv fn entries_changelog_error(entries: Vec<ChangeEntry>) -> str {
     if entries.is_empty() { return "at least one changelog entry is required" }
     if entries.len() > 1000 { return "too many changelog entries" }
@@ -546,7 +743,8 @@ priv fn entries_changelog_error(entries: Vec<ChangeEntry>) -> str {
             return "unknown changelog section: ${entries[i].section}"
         }
         let text = entries[i].text.trim()
-        if text.is_empty() || text.len() > 1024 || has_control(entries[i].text) {
+        if text.is_empty() || text.len() > 1024 || has_control(entries[i].text)
+            || has_heading_spoof(entries[i].text) {
             return "changelog entry text is malformed"
         }
         // Entries render into published Markdown/HTML: no raw
@@ -576,6 +774,19 @@ priv fn entries_changelog_error(entries: Vec<ChangeEntry>) -> str {
                 return "changelog entry link scheme is not allowed: ${text}"
             }
             rest = dest_full
+        }
+        // Reference-style links ("[text][label]", "[label][]",
+        // "![alt][label]") resolve through a definition elsewhere
+        // in the document, so the destination is invisible here:
+        // a pre-planted "[label]: javascript:..." would render
+        // through an entry that looks clean. Inline links only.
+        if text.contains("][") {
+            return "changelog entry uses a reference-style link; use an inline https link: ${text}"
+        }
+        // An entry that is itself a link definition plants a
+        // target for every other reference in the document.
+        if !link_definition(text).is_empty() {
+            return "changelog entry is a link reference definition: ${text}"
         }
         let j = i + 1
         loop {
@@ -650,7 +861,16 @@ pub fn changelog_versions(text: str) -> Vec<str> {
             continue
         }
         if !in_fence.is_empty() { continue }
-        if trimmed.starts_with("## [") {
+        // Skeleton headings (NBSP/ZWSP/fullwidth/tab variants)
+        // are releases to a reader; report them so a caller
+        // comparing versions is not blind to a spoofed section.
+        let effective = if trimmed.starts_with("## [") {
+            trimmed.clone()
+        } else {
+            heading_skeleton(trimmed)
+        }
+        if effective.starts_with("## [") {
+            let trimmed = effective
             let close = (try trimmed.find("]")).ok()
             if close is .Some(at) && at > 4 {
                 let version = trimmed[4..at].clone()
@@ -697,6 +917,7 @@ pub fn changelog_insert(existing: str, version: str, date: str, entries: Vec<Cha
     let unreleased_count: u64 = 0
     let insert_at = lines.len()
     let heading_versions = Vec.new<str>()
+    let definition_labels = Vec.new<str>()
     let i: u64 = 0
     loop {
         if i >= lines.len() { break }
@@ -709,6 +930,35 @@ pub fn changelog_insert(existing: str, version: str, date: str, entries: Vec<Cha
             continue
         }
         if in_fence.is_empty() {
+            if has_heading_spoof(lines[i])
+                && (heading_skeleton(trimmed).starts_with("## [")
+                    || heading_skeleton(trimmed) == "## [unreleased]"
+                    || heading_skeleton(trimmed) == "## unreleased"
+                    || lines[i].contains("\u{2028}")
+                    || lines[i].contains("\u{2029}")) {
+                return .Err("changelog heading uses unicode spoof characters: ${trimmed}")
+            }
+            let skeleton = heading_skeleton(trimmed)
+            if (skeleton.starts_with("## [") || skeleton == "## unreleased")
+                && !trimmed.starts_with("## [")
+                && trimmed != "## Unreleased" {
+                return .Err("changelog heading is not in canonical ## [version] form: ${trimmed}")
+            }
+            if trimmed.starts_with("[") && i + 1 < lines.len() {
+                let underline = lines[i + 1].trim()
+                let close = (try trimmed.find("]")).ok()
+                if close is .Some(at) && at > 1
+                    && (underline.starts_with("===") || underline == "---") {
+                    let raw = trimmed[1..at].clone()
+                    let is_release = match parse_semver(raw) {
+                        .Ok(_) => true,
+                        .Err(_) => ascii_lower(raw) == "unreleased",
+                    }
+                    if is_release {
+                        return .Err("changelog release heading must use ## [version] form, not setext: ${trimmed}")
+                    }
+                }
+            }
             if trimmed == "## [Unreleased]" || trimmed == "## Unreleased" {
                 unreleased_count = unreleased_count + 1
                 if unreleased_at == lines.len() { unreleased_at = i }
@@ -743,9 +993,71 @@ pub fn changelog_insert(existing: str, version: str, date: str, entries: Vec<Cha
                 && i > unreleased_at {
                 // A non-release heading ends the Unreleased body.
                 insert_at = i
+            } else if !link_definition(trimmed).is_empty() {
+                // Link reference definitions already in the
+                // document decide where "[label]" references and
+                // the "[version]" / "[Unreleased]" headings point.
+                // A pre-planted definition for the version being
+                // inserted (or Unreleased) hijacks the new
+                // heading, a duplicate label is ambiguous (first
+                // wins in Markdown), and an unsafe scheme renders
+                // through any reference to it: all refused.
+                // Ordinary compare links for old releases
+                // ("[1.2.0]: https://...") stay legal.
+                let definition = link_definition(trimmed)
+                let parts = definition.split("\n")
+                let label = parts[0].clone()
+                let dest = if parts.len() > 1 {
+                    parts[1].clone()
+                } else { "".clone() }
+                if definition_labels.contains(label) {
+                    return .Err("changelog has a duplicate link definition: [${label}]")
+                }
+                if label == "unreleased" || label == ascii_lower(wanted) {
+                    return .Err("changelog has a pre-planted link definition for [${label}]; add it after inserting the release")
+                }
+                if !label.starts_with("^") && !link_dest_ok(dest) {
+                    return .Err("changelog link definition has an unsafe destination: [${label}]: ${dest}")
+                }
+                definition_labels.push(label)
             }
         }
         i = i + 1
+    }
+    // Shortcut references in the new entries ("see [label]")
+    // resolve through definitions already in the document; the
+    // entry alone does not show that destination, so a match is
+    // refused even when the definition itself is https.
+    for entry in entries {
+        let text = entry.text.trim()
+        let pos: u64 = 0
+        loop {
+            if pos >= text.len() { break }
+            if text.byte(pos) != 91 {
+                pos = pos + 1
+                continue
+            }
+            let close = pos + 1
+            loop {
+                if close >= text.len() || text.byte(close) == 93 {
+                    break
+                }
+                close = close + 1
+            }
+            if close >= text.len() { break }
+            let after = if close + 1 < text.len() {
+                text.byte(close + 1)
+            } else { 0 }
+            if after != 40 {
+                let label = normalized_link_label(
+                    text[pos + 1..close].clone())
+                if !label.is_empty() && !label.starts_with("^")
+                    && definition_labels.contains(label) {
+                    return .Err("changelog entry references a pre-existing link definition: [${label}]")
+                }
+            }
+            pos = close + 1
+        }
     }
     if unreleased_count > 1 {
         return .Err("changelog has multiple Unreleased sections")

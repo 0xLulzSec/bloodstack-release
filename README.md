@@ -47,8 +47,11 @@ timestamps are errors, never silently repaired.
   `provenance_envelope_json` package the signed payload. Signing
   and signature verification stay with the caller and its key.
 - **Versioning.** Strict SemVer 2.0.0 parsing (optional leading
-  `v`), precedence comparison including the prerelease chain, and
-  bumping (`major` / `minor` / `patch` / `prerelease` with optional
+  `v`), precedence comparison including the prerelease chain
+  (build metadata ignored, per spec), an additive
+  `compare_semver_total` total order that breaks precedence ties
+  by build metadata for deterministic sorting/deduplication
+  (not a precedence rule), and bumping (`major` / `minor` / `patch` / `prerelease` with optional
   label / `release`) with release-in-place semantics for
   prereleases. Conventional commits are parsed (scope, `!`, and
   `BREAKING CHANGE:` footers), and `next_version` derives the next
@@ -67,13 +70,11 @@ This package is a library (no `entry`, `caps: []`); the demo program
 lives in `examples/`. It is **not tagged or published yet** — the
 local release gate is prepared (see [RELEASE-GATE.md](RELEASE-GATE.md))
 and the publish path after final approval is git tag → bloodbank →
-blood.supply. Once the `v0.1.0` tag exists, install with:
+blood.supply. No release tag exists yet for this package (local
+development version 0.1.0), so there is no pinned
+`blood pkg add github:…@vX.Y.Z` install to copy today.
 
-```bash
-blood pkg add github:0xLulzSec/bloodstack-release@v0.1.0 --name bloodstack_release
-```
-
-Or vendor the package inside your checkout as a workspace member and
+Vendor the package inside your checkout as a workspace member and
 add it as a path dependency in `package.blood` (path dependencies
 outside the checkout are refused by the toolchain). No capabilities
 are required by the library itself; the demo entry point uses
@@ -111,10 +112,18 @@ a real one.
   reproducible and makes lexical order chronological; offsets and
   fractional seconds are refused rather than normalized.
 - Artifact names are clean relative paths: no absolute paths, `.`
-  or `..` components, backslashes, or leading `-`.
+  or `..` components, backslashes, leading `-`, or
+  invisible/format characters (BOM, zero-width, word joiner,
+  bidi overrides, exotic spaces) that render as nothing while
+  comparing unequal to the visible name. Ordinary non-ASCII
+  names remain legal.
 - Component licenses must be SPDX ids or expressions (`MIT`,
   `Apache-2.0 OR MIT`); they are emitted as CycloneDX license
   expressions and SPDX `licenseConcluded` values.
+  `NOASSERTION`/`NONE` are standalone values only, never part of
+  an expression; `LicenseRef-`/`DocumentRef-...:LicenseRef-`
+  suffixes must be real idstrings; redundant or deeply nested
+  parentheses are refused.
 - The package does not sign or verify signatures, fetch dependency
   metadata, or walk a filesystem. It formats and validates what
   the caller gives it; key management and artifact collection are
@@ -129,8 +138,11 @@ a real one.
 Inputs that used to slip through are now refused:
 
 - Checksum artifact names contain no spaces or shell/glob
-  characters (`*evil`, `a b.txt`, `a;b.txt`), and duplicate
-  names are detected case-insensitively (`A.txt` vs `a.txt`).
+  characters (`*evil`, `a b.txt`, `a;b.txt`), no
+  invisible/format characters (BOM, zero-width, bidi, exotic
+  spaces), and duplicate names are detected case-insensitively
+  (`A.txt` vs `a.txt`). A BOM before the first manifest digest
+  is refused.
 - SBOM purls must match the component name and version exactly
   (`pkg:generic/alpha@2.0.1` for alpha 2.0.1); percent-escapes
   must be valid and must not encode separators or traversal
@@ -140,7 +152,11 @@ Inputs that used to slip through are now refused:
   organization names — no `Organization:`/`Person:` prefixes,
   emails, or URLs; the SPDX renderer adds the prefix. License
   `WITH` takes only a known SPDX exception id after a simple
-  license id.
+  license id; `NOASSERTION`/`NONE` may not appear inside an
+  expression, take `+`/`WITH`, or be parenthesized; degenerate
+  `LicenseRef-` idstrings are refused (`DocumentRef-x:LicenseRef-y`
+  is the legal external form); redundant parentheses and
+  nesting deeper than 16 are refused.
 - The default SPDX document namespace is a content address over
   canonically ordered components and every component field
   (including supplier and kind), so reordering components does
@@ -151,13 +167,27 @@ Inputs that used to slip through are now refused:
   (`?token=...`) are refused. Builder and build-type ids must
   be query-free `https` URIs. Secret-looking external
   parameters (by name or credential-shaped value) never render
-  into the statement.
+  into the statement. The credential scan normalizes first
+  (percent/unicode/entity decoding, zero-width stripping,
+  homoglyph folding, separator-split prefixes, base64/hex
+  unwrapping, sensitive query/assignment pairs,
+  `Authorization: Basic`), so encoded parameter values,
+  invocation ids, and encoded sensitive query keys are refused
+  too; builder/build-type ids also refuse encoded `?`/`#`. The
+  scan is byte-based, does not trap on non-ASCII values, and is
+  a heuristic, not a proof.
 - Changelog insertion ignores headings inside code fences,
   requires existing versions in descending order and the new
   version newer than the latest release, and refuses Unreleased
   draft content that is not among the release entries instead
-  of deleting or splicing it. Entries refuse raw HTML and
-  `javascript:`/`data:` links.
+  of deleting or splicing it. Entries refuse raw HTML,
+  `javascript:`/`data:` links, reference-style links
+  (`[text][label]`), and link-definition entries; insertion
+  refuses pre-planted definitions for the new version or
+  `Unreleased` (even over https), duplicate definitions,
+  unsafe-scheme definitions, and shortcut references that
+  resolve through a pre-existing definition. Ordinary compare
+  links for old releases stay legal.
 - Prerelease bumping increments numeric identifiers of any
   magnitude exactly (no overflow downgrade).
 - `package_version` / `set_package_version` ignore `version:`
@@ -171,7 +201,7 @@ Inputs that used to slip through are now refused:
 ## Development
 
 ```bash
-blood test --release    # 44 tests
+blood test --release    # 50 tests
 cd examples && blood run     # miniature release pipeline demo
 scripts/release-gate.sh --with-tests
 ```

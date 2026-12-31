@@ -661,12 +661,14 @@ test "negative: sbom purl must match name and version exactly" {
         assert validate_sbom(sbom) is .Err(_)
         assert sbom_cyclonedx_json(sbom) is .Err(_)
     }
-    // Percent-encoded name that decodes to the component is fine.
+    // r3: percent-encoding must be canonical. "%61lpha" and
+    // "alpha" are one component with two identities; the
+    // non-canonical spelling is refused (see r3 purl test).
     let ok = sbom_fixture()
     let c2 = Component.new("alpha", "2.0.1")
     c2.purl = "pkg:generic/%61lpha@2.0.1"
     ok.components = [c2]
-    assert validate_sbom(ok) is .Ok(_)
+    assert validate_sbom(ok) is .Err(_)
     let ns = sbom_fixture()
     let c3 = Component.new("alpha", "2.0.1")
     c3.purl = "pkg:maven/com.example/alpha@2.0.1"
@@ -879,4 +881,400 @@ test "negative: dsse payload type is pinned to in-toto" {
     }
     assert dsse_envelope_json(bytes_of("{}"), DSSE_PAYLOAD_TYPE, [DsseSignature.new("k", good)]) is .Ok(_)
     assert dsse_envelope_json(bytes_of("{}"), "", [DsseSignature.new("k", good)]) is .Ok(_)
+}
+
+// ---------- negative tests: differential r2 ----------
+
+fn r2_utf8(bs: Vec<u8>) -> str {
+    let buf = std.bytes.Bytes.new()
+    for b in bs { buf.push_byte(b) }
+    buf.to_str() ?? ""
+}
+
+fn r2_encoded_forms() -> Vec<str> {
+    let pct = "%67%68%70%5f"
+    let hexs = "6768705f"
+    let i: u64 = 0
+    loop {
+        if i >= 36 { break }
+        pct.push("%41")
+        hexs.push("41")
+        i = i + 1
+    }
+    let b64 = ""
+    b64.push("Z2hw")
+    b64.push("X0FB")
+    i = 0
+    loop {
+        if i >= 11 { break }
+        b64.push("QUFB")
+        i = i + 1
+    }
+    b64.push("QQ==")
+    let basic = ""
+    basic.push("dXNlcjpo")
+    basic.push("dW50ZXIycGFzcw==")
+    let zw = r2_utf8([226, 128, 139])
+    [
+        pct, hexs, b64,
+        "gh p_${"AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"}",
+        "g${zw}h${zw}p_${"AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"}",
+        "https://example.com/x?token=abc123xyz",
+        "Authorization: Basic ${basic}",
+        "Basic ${basic}",
+        "password=hunter2xyz",
+    ]
+}
+
+test "negative: checksum artifact invisible names refused" {
+    let bom = r2_utf8([239, 187, 191])
+    let zw = r2_utf8([226, 128, 139])
+    let wj = r2_utf8([226, 129, 160])
+    let rlo = r2_utf8([226, 128, 174])
+    let nbsp = r2_utf8([194, 160])
+    for name in ["${bom}app.tar.gz", "app${zw}.tar.gz",
+        "app${wj}.tar.gz", "app${rlo}txt", "dist/${bom}a.txt",
+        "app${nbsp}tar.gz", "a${zw}.txt"] {
+        assert checksums_manifest(
+            [Artifact.new(name.clone(), bytes_of("x"))]) is .Err(_)
+        let line = "${sha256_hex_str("a")}  ${name}\n"
+        assert parse_checksums_manifest(line) is .Err(_)
+    }
+    // Visually identical pair is two lines for one visible file.
+    let pair: Vec<Artifact> = [
+        Artifact.new("a.txt", bytes_of("1")),
+        Artifact.new("a${zw}.txt", bytes_of("2")),
+    ]
+    assert checksums_manifest(pair) is .Err(_)
+    // A BOM before the first digest was and stays refused.
+    let mani = ok_str(checksums_manifest(artifacts()))
+    assert parse_checksums_manifest("${bom}${mani}") is .Err(_)
+    // Ordinary non-ASCII names are still legal.
+    let cafe = "caf${r2_utf8([195, 169])}.txt"
+    assert checksums_manifest(
+        [Artifact.new(cafe, bytes_of("x"))]) is .Ok(_)
+}
+
+test "negative: sbom license noassertion expression and licenseref degenerate" {
+    for lic in ["MIT OR NOASSERTION", "NONE AND MIT", "NOASSERTION+",
+        "NONE+", "NONE WITH Classpath-exception-2.0",
+        "NOASSERTION WITH Classpath-exception-2.0", "(NOASSERTION)",
+        "LicenseRef--", "LicenseRef-.", "LicenseRef-:",
+        "LicenseRef-a:b:c", "LicenseRef-foo+", "LicenseRef-.foo",
+        "LicenseRef-foo.", "LicenseRef-foo..bar", "MIT:foo",
+        "((MIT))", "(MIT)", "MIT AND ((Apache-2.0))",
+        "((MIT OR Apache-2.0))"] {
+        let sbom = sbom_fixture()
+        let c = Component.new("x", "1.0.0")
+        c.license = lic.clone()
+        sbom.components = [c]
+        assert validate_sbom(sbom) is .Err(_)
+        assert sbom_cyclonedx_json(sbom) is .Err(_)
+        assert sbom_spdx_json(sbom) is .Err(_)
+    }
+    // Deep nesting is refused even when every group has an operator.
+    let deep = ""
+    let i: u64 = 0
+    loop {
+        if i >= 20 { break }
+        deep.push("(MIT OR ")
+        i = i + 1
+    }
+    deep.push("Apache-2.0")
+    i = 0
+    loop {
+        if i >= 20 { break }
+        deep.push(")")
+        i = i + 1
+    }
+    let deep_sbom = sbom_fixture()
+    let dc = Component.new("x", "1.0.0")
+    dc.license = deep
+    deep_sbom.components = [dc]
+    assert validate_sbom(deep_sbom) is .Err(_)
+    // Standalone NOASSERTION / NONE, real LicenseRefs (including
+    // the DocumentRef form), and operator groups stay legal.
+    for lic in ["NOASSERTION", "NONE", "LicenseRef-foo",
+        "LicenseRef-foo-1.2", "DocumentRef-doc1:LicenseRef-foo",
+        "(MIT OR Apache-2.0) AND BSD-3-Clause",
+        "MIT OR LicenseRef-foo"] {
+        let sbom = sbom_fixture()
+        let c = Component.new("x", "1.0.0")
+        c.license = lic.clone()
+        sbom.components = [c]
+        assert validate_sbom(sbom) is .Ok(_)
+    }
+}
+
+test "negative: changelog reference links and preplanted definitions" {
+    for txt in ["Click [here][x] now.", "Click [x][] now.",
+        "![alt][x] shipped.", "[x]: https://evil.example.com/x",
+        "Click [here][X] now."] {
+        let entries: Vec<ChangeEntry> = [
+            ChangeEntry.new("Added", txt.clone())]
+        assert changelog_section("1.3.0", "2026-12-31", entries) is .Err(_)
+    }
+    let ref_entries: Vec<ChangeEntry> = [
+        ChangeEntry.new("Added", "Click [here][x] now.")]
+    let planted = "# Changelog\n\n## [Unreleased]\n\n## [1.2.0] - 2026-12-01\n\n[x]: javascript:alert(1)\n"
+    assert changelog_insert(planted, "1.3.0", "2026-12-31", ref_entries)
+        is .Err(_)
+    let entries: Vec<ChangeEntry> = [
+        ChangeEntry.new("Added", "New thing.")]
+    // Pre-planted definitions for the new heading / Unreleased,
+    // even over https, and duplicate or unsafe definitions.
+    for doc in [
+        "# Changelog\n\n## [Unreleased]\n\n## [1.2.0] - 2026-12-01\n\n[1.3.0]: https://evil.example.com/phish\n",
+        "# Changelog\n\n## [Unreleased]\n\n## [1.2.0] - 2026-12-01\n\n[unreleased]: https://evil.example.com/phish\n",
+        "# Changelog\n\n## [Unreleased]\n\n## [1.2.0] - 2026-12-01\n\n[x]: https://example.com/a\n[x]: https://example.com/b\n",
+        "# Changelog\n\n## [Unreleased]\n\n## [1.2.0] - 2026-12-01\n\n[x]: data:text/html;base64,PHNjcmlwdD4=\n",
+        "# Changelog\n\n## [Unreleased]\n\n## [1.2.0] - 2026-12-01\n\n[x]: //evil.example.com/x\n",
+    ] {
+        assert changelog_insert(doc.clone(), "1.3.0", "2026-12-31", entries)
+            is .Err(_)
+    }
+    // Shortcut reference through a pre-existing definition.
+    let shortcut: Vec<ChangeEntry> = [
+        ChangeEntry.new("Added", "See [guide] now.")]
+    let with_def = "# Changelog\n\n## [Unreleased]\n\n## [1.2.0] - 2026-12-01\n\n[guide]: https://evil.example.com/guide\n"
+    assert changelog_insert(with_def, "1.3.0", "2026-12-31", shortcut)
+        is .Err(_)
+    // Ordinary compare links for old releases, bracketed prose
+    // with no definition, and footnotes stay legal.
+    let compare = "# Changelog\n\n## [Unreleased]\n\n## [1.2.0] - 2026-12-01\n\n[1.2.0]: https://github.com/example/app/compare/v1.1.0...v1.2.0\n[^1]: A footnote.\n"
+    let bracket: Vec<ChangeEntry> = [
+        ChangeEntry.new("Fixed", "Fixed [parser] crash [^1].")]
+    assert changelog_insert(compare, "1.3.0", "2026-12-31", bracket)
+        is .Ok(_)
+}
+
+test "negative: semver total order breaks build metadata ties" {
+    // Precedence is unchanged: build metadata is ignored there.
+    assert compare_semver("1.0.0+aaa", "1.0.0+zzz") is .Ok(0)
+    assert compare_semver("1.0.0", "1.0.0+aaa") is .Ok(0)
+    // The additive total order is deterministic and antisymmetric.
+    assert compare_semver_total("1.0.0", "1.0.0+aaa") is .Ok(-1)
+    assert compare_semver_total("1.0.0+aaa", "1.0.0") is .Ok(1)
+    assert compare_semver_total("1.0.0+aaa", "1.0.0+zzz") is .Ok(-1)
+    assert compare_semver_total("1.0.0+zzz", "1.0.0+aaa") is .Ok(1)
+    assert compare_semver_total("1.0.0+aaa", "1.0.0+aaa") is .Ok(0)
+    assert compare_semver_total("1.0.0+2", "1.0.0+10") is .Ok(-1)
+    assert compare_semver_total("1.0.0+001", "1.0.0+1") is .Ok(0)
+    assert compare_semver_total("1.0.0+1", "1.0.0+alpha") is .Ok(-1)
+    assert compare_semver_total("1.0.0+alpha", "1.0.0+alpha.1") is .Ok(-1)
+    assert compare_semver_total("1.0.0-alpha+zzz", "1.0.0+aaa") is .Ok(-1)
+    assert compare_semver_total("2.0.0+aaa", "1.0.0+zzz") is .Ok(1)
+    assert compare_semver_total("bogus", "1.0.0") is .Err(_)
+}
+
+test "negative: provenance parameter encoding refused" {
+    for v in r2_encoded_forms() {
+        let p = provenance_fixture()
+        p.parameters = [NameValue.new("channel", v.clone())]
+        assert validate_provenance(p) is .Err(_)
+        assert provenance_statement_json(p) is .Err(_)
+    }
+    // Encoded sensitive query keys in material/source URIs, an
+    // encoded query in the builder id, and an encoded invocation.
+    let p2 = provenance_fixture()
+    p2.materials = [Material.new(
+        "https://example.com/t.tgz?%74oken=abc123", sha256_hex_str("t"))]
+    assert validate_provenance(p2) is .Err(_)
+    let p3 = provenance_fixture()
+    p3.source_uri = "git+https://github.com/example/app?access%5f%74oken=abc123"
+    assert validate_provenance(p3) is .Err(_)
+    let p4 = provenance_fixture()
+    p4.builder_id = "https://builder.example.com/v1%3ftoken=abc123"
+    assert validate_provenance(p4) is .Err(_)
+    let p5 = provenance_fixture()
+    p5.invocation_id = r2_encoded_forms()[0].clone()
+    assert validate_provenance(p5) is .Err(_)
+    // Innocent parameters, including non-ASCII text, stay legal.
+    let ok = provenance_fixture()
+    ok.parameters = [
+        NameValue.new("channel", "stable"),
+        NameValue.new("city", "caf${r2_utf8([195, 169])}"),
+        NameValue.new("docs", "https://example.com/docs?page=2"),
+    ]
+    assert validate_provenance(ok) is .Ok(_)
+}
+
+test "negative: provenance materials and parameters sorted exactly once" {
+    // Regression for the alleged sort_materials left-half
+    // duplication: every size and order renders each material
+    // and parameter exactly once, in sorted order.
+    let n: u64 = 0
+    loop {
+        if n >= 20 { break }
+        let p = provenance_fixture()
+        let mats = Vec.new<Material>()
+        let params = Vec.new<NameValue>()
+        let i: u64 = 0
+        loop {
+            if i >= n { break }
+            let k = (i * 7) % 20
+            mats.push(Material.new(
+                "https://example.com/m${k}.tgz", sha256_hex_str("m${k}")))
+            params.push(NameValue.new("p${k}", "v${k}"))
+            i = i + 1
+        }
+        p.materials = mats
+        p.parameters = params
+        let json = ok_str(provenance_statement_json(p))
+        // n materials + the source dependency.
+        assert json.split("\"uri\"").len() == n + 2
+        if n >= 2 {
+            assert json.split("m0.tgz").len() == 2
+            assert json.split("\"p0\"").len() == 2
+        }
+        n = n + 1
+    }
+    let p = provenance_fixture()
+    p.materials = [
+        Material.new("https://example.com/z.tgz", sha256_hex_str("z")),
+        Material.new("https://example.com/a.tgz", sha256_hex_str("a")),
+        Material.new("https://example.com/m.tgz", sha256_hex_str("m")),
+    ]
+    let json = ok_str(provenance_statement_json(p))
+    let a_at = (try json.find("a.tgz")).ok() ?? 0
+    let m_at = (try json.find("m.tgz")).ok() ?? 0
+    let z_at = (try json.find("z.tgz")).ok() ?? 0
+    assert a_at > 0 && a_at < m_at && m_at < z_at
+}
+
+test "negative r3: provenance uri userinfo and fragment" {
+    for uri in ["https://example.com/tool.tgz#section",
+        "https://example.com/tool.tgz#tokenvaluefrag",
+        "https://example.com/tool.tgz#/cb?token=fragval",
+        "https://example.com/tool.tgz%23token=fragval",
+        "https://user%40example.com@evil.example/tool.tgz",
+        "https://example.com%40evil.example/tool.tgz",
+        "https://user:passfrag@example.com/tool.tgz"] {
+        let p = provenance_fixture()
+        p.materials = [Material.new(uri.clone(), sha256_hex_str("t"))]
+        assert validate_provenance(p) is .Err(_)
+        assert provenance_statement_json(p) is .Err(_)
+    }
+    let src = provenance_fixture()
+    src.source_uri = "git+https://github.com/example/app%23frag"
+    assert validate_provenance(src) is .Err(_)
+    let src2 = provenance_fixture()
+    src2.source_uri = "git+https://github.com/example/app#frag"
+    assert validate_provenance(src2) is .Err(_)
+    // The bare git user of git+ssh is a username, not a
+    // credential; a token elsewhere in that URI still fails.
+    let ssh = provenance_fixture()
+    ssh.source_uri = "git+ssh://git@github.com/example/app"
+    assert validate_provenance(ssh) is .Ok(_)
+    let ssh_bad = provenance_fixture()
+    ssh_bad.source_uri = "git+ssh://git@github.com/example/app?token=fragval"
+    assert validate_provenance(ssh_bad) is .Err(_)
+    let ssh_user = provenance_fixture()
+    ssh_user.source_uri = "git+ssh://admin@github.com/example/app"
+    assert validate_provenance(ssh_user) is .Err(_)
+}
+
+test "negative r3: sbom purl canonical encoding" {
+    // Double-encoding: %252f -> %2f -> separator downstream.
+    let s1 = sbom_fixture()
+    let c1 = Component.new("%2fetc", "1.0.0")
+    c1.purl = "pkg:generic/%252fetc@1.0.0"
+    c1.license = "MIT"
+    s1.components = [c1]
+    assert validate_sbom(s1) is .Err(_)
+    let s2 = sbom_fixture()
+    let c2 = Component.new("alpha", "1.0.0")
+    c2.purl = "pkg:generic/%252e%252e/alpha@1.0.0"
+    c2.license = "MIT"
+    s2.components = [c2]
+    assert validate_sbom(s2) is .Err(_)
+    // Non-canonical escapes duplicate a component identity.
+    let s3 = sbom_fixture()
+    let ca = Component.new("alpha", "1.0.0")
+    ca.purl = "pkg:generic/alpha@1.0.0"
+    ca.license = "MIT"
+    let cb = Component.new("alpha", "1.0.0")
+    cb.purl = "pkg:generic/%61lpha@1.0.0"
+    cb.license = "MIT"
+    s3.components = [ca, cb]
+    assert validate_sbom(s3) is .Err(_)
+    let s4 = sbom_fixture()
+    let c4 = Component.new("alpha", "1.0.0")
+    c4.purl = "pkg:generic/alpha@%31.0.0"
+    c4.license = "MIT"
+    s4.components = [c4]
+    assert validate_sbom(s4) is .Err(_)
+    // Escapes that must be encoded stay legal: UTF-8 name bytes.
+    let s5 = sbom_fixture()
+    let c5 = Component.new("caf${r2_utf8([195, 169])}", "1.0.0")
+    c5.purl = "pkg:generic/caf%C3%A9@1.0.0"
+    c5.license = "MIT"
+    s5.components = [c5]
+    assert validate_sbom(s5) is .Ok(_)
+}
+
+test "negative r3: changelog unicode heading spoof" {
+    let zw = r2_utf8([226, 128, 139])
+    let nbsp = r2_utf8([194, 160])
+    let bom = r2_utf8([239, 187, 191])
+    let fw = r2_utf8([239, 188, 131])
+    let ls = r2_utf8([226, 128, 168])
+    let entries = [ChangeEntry.new("Added", "new thing")]
+    let doc = "# Changelog\n\n## [Unreleased]\n\n## [1.2.0] - 2026-12-01\n\n### Added\n\n- first\n"
+    assert changelog_insert(doc, "1.3.0", "2026-12-31", entries) is .Ok(_)
+    for spoof in ["## ${zw}[1.3.0] - 2026-12-31",
+        "##${nbsp}[9.9.9] - 2026-12-31",
+        "${fw}${fw} [9.9.9] - 2026-12-31",
+        "${bom}## [9.9.9] - 2026-12-31",
+        "##\t[9.9.9] - 2026-12-31",
+        "##  [9.9.9] - 2026-12-31"] {
+        assert changelog_insert("${doc}\n${spoof}\n", "1.3.0", "2026-12-31", entries) is .Err(_)
+    }
+    assert changelog_insert("${doc}\n[9.9.9] - 2026-12-31\n===\n", "1.3.0", "2026-12-31", entries) is .Err(_)
+    // Entry text cannot smuggle a heading past a line split.
+    let bad = [ChangeEntry.new("Added", "fine${ls}## [9.9.9] - 2026-12-31")]
+    assert changelog_section("1.3.0", "2026-12-31", bad) is .Err(_)
+    // changelog_versions reports the spoofed release too.
+    let versions = changelog_versions("${doc}\n##${nbsp}[9.9.9] - 2026-12-31\n")
+    assert versions.contains("9.9.9")
+    assert versions.contains("1.2.0")
+}
+
+test "negative r3: checksum duplicate entry normalization" {
+    let h = sha256_hex_str("x")
+    assert parse_checksums_manifest("${h}  dist/a.tgz\n${h}  dist/a.tgz\n") is .Err(_)
+    let e_acute = r2_utf8([195, 169])
+    let combining = r2_utf8([204, 129])
+    assert parse_checksums_manifest(
+        "${h}  dist/caf${e_acute}.tgz\n${h}  dist/cafe${combining}.tgz\n") is .Err(_)
+    assert parse_checksums_manifest(
+        "${h}  dist/a.tgz\n${h}  dist/a.tgz.\n") is .Err(_)
+    assert checksums_manifest([
+        Artifact.new("dist/caf${e_acute}.tgz", bytes_of("x")),
+        Artifact.new("dist/cafe${combining}.tgz", bytes_of("y")),
+    ]) is .Err(_)
+    // Distinct names still verify.
+    assert parse_checksums_manifest(
+        "${h}  dist/a.tgz\n${sha256_hex_str("y")}  dist/b.tgz\n") is .Ok(_)
+}
+
+test "negative r3: tar zip artifact member path names" {
+    for name in ["dist/app.zip:evil", "C:/evil.tgz", "C:evil.tgz",
+        "dist/CON", "dist/aux.txt", "dist/com1.tgz", "dist/lpt9",
+        "dist/app.tgz.", "dist/../evil.tgz", "/abs/evil.tgz",
+        "dist\\evil.tgz"] {
+        assert checksum_entry(Artifact.new(name.clone(), bytes_of("x"))) is .Err(_)
+    }
+    let long_part = "a"
+    let i: u64 = 0
+    loop {
+        if i >= 300 { break }
+        long_part.push("a")
+        i = i + 1
+    }
+    assert checksum_entry(Artifact.new("dist/${long_part}.tgz", bytes_of("x"))) is .Err(_)
+    for name in ["dist/app-1.3.0.tar.gz", "dist/app_1.3.0.zip",
+        "README.md", "dist/.hidden.tgz"] {
+        assert checksum_entry(Artifact.new(name.clone(), bytes_of("x"))) is .Ok(_)
+    }
 }
