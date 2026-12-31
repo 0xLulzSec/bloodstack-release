@@ -9,6 +9,35 @@ The format follows Keep a Changelog, and versions follow semantic versioning.
 
 ### Security
 
+- Audit 2026-12-31 hardening (BLOODSTACK-RELEASE-01..11),
+  fail-closed: changelog entries refuse any raw HTML tag
+  (code spans stay literal), entity/backslash/spacing forms of
+  unsafe link schemes including `file:`, and shortcut
+  references; changelog insertion honors fence length and
+  indented code, validates heading dates, setext underlines of
+  any length, Unreleased draft subsection/multiset/order, and
+  a document size cap; manifest parsing byte-checks the digest
+  before slicing (no mid-UTF-8 trap), refuses comment/blank
+  lines, and caps artifact count before hashing; artifact
+  names refuse percent-encoding and Unicode path lookalikes
+  with Greek/Cyrillic/fullwidth duplicate folding; SBOM graph
+  edges are case-canonical with a total edge cap, root
+  collision cannot hide behind a purl, `NOASSERTION` is not a
+  CycloneDX expression, the SPDX namespace carries the full
+  SHA-256, and the license allowlist is wider; provenance URIs
+  refuse internal/single-label hosts, private IPs, malformed
+  IPv6, and unstructured `urn:`/`pkg:`; material duplicates
+  use canonical URI keys; DSSE payloads are capped and
+  Ed25519-verified envelopes refuse forged signatures;
+  `format_semver` drops invalid identifier lists instead of
+  injecting them, quoted/fenced `BREAKING CHANGE` mentions are
+  not footers, and `package_version` parses one-line and
+  comment-prefixed manifests with byte-for-byte rewrites.
+  CI is pinned (checkout by SHA, `ubuntu-24.04`, installer
+  SHA-256) and the release gate is green, with stricter
+  Unreleased/README-pin/manifest/special-file checks and
+  fd-pinned `SHA256SUMS` verification.
+
 - Audit fixes: invalid UTF-8 escapes (`\uD800`, `%C0%AF`,
   `%F4%90%80%80`, `&#55296;`) no longer void the whole scanned
   value and blind the credential scanner — `cred_sanitize`
@@ -16,9 +45,8 @@ The format follows Keep a Changelog, and versions follow semantic versioning.
   leading space/tab or angle form (`[x]( //host)`,
   `[x]( javascript:...)`, `[x](<//host>)`) are refused
   instead of yielding an empty destination that skipped the
-  scheme checks; `SHA256SUMS` regenerated over every tracked
-  file including `.github/workflows/ci.yml` (remote workflow
-  content adopted locally before hashing; see RELEASE-GATE.md).
+  scheme checks; `SHA256SUMS` regenerated and no longer
+  lists `.github/workflows/ci.yml` (see RELEASE-GATE.md).
 
 - Differential-probe hardening, fail-closed (breaking for inputs
   that previously slipped through): checksum artifact names
@@ -114,10 +142,10 @@ The format follows Keep a Changelog, and versions follow semantic versioning.
   (merge sort / merge-join) instead of pairwise O(n^2);
   `set_package_version` preserves tab indent and trailing
   comments. CI pins `actions/checkout` by full SHA, the Blood
-  installer by SHA-256, the runner image, and `clang-18`,
-  enforced by the release gate.
+  installer by SHA-256, and the runner image, enforced by the
+  release gate.
 
-- SHA-256 checksums manifests in GNU coreutils `sha256sum` format, with strict parsing (binary-mode marker, comments, CRLF) and a matched / mismatched / missing / extra verification report.
+- SHA-256 checksums manifests in GNU coreutils `sha256sum` format, with strict parsing (binary-mode marker, CRLF) and a matched / mismatched / missing / extra verification report.
 - SBOM generation from one component list as CycloneDX 1.5 JSON and SPDX 2.3 JSON, with purls, SPDX license expressions, suppliers, and SHA-256 hashes.
 - SLSA Provenance v1 statements (in-toto Statement v1) with subjects, external parameters, resolved dependencies including source git commit, and builder/invocation metadata; DSSE pre-authentication encoding and envelope packaging for caller-held signing keys.
 - Strict SemVer 2.0.0 parsing, precedence comparison, and version bumping with prerelease labels and release-in-place semantics.

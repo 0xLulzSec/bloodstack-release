@@ -51,6 +51,22 @@ grep -Eq '^[[:space:]]*caps:[[:space:]]*\[\]' package.blood \
     || fail "root package.blood must declare caps: []"
 grep -Eq '^[[:space:]]*entry:' examples/package.blood \
     || fail "examples/package.blood lost its entry (demo program)"
+# Duplicate fields or block comments would let this grep/sed
+# parse diverge from the compiler's: exactly one of each field,
+# no block comments in either manifest.
+for manifest in package.blood examples/package.blood; do
+    if grep -Fq '/*' "$manifest"; then
+        fail "$manifest contains a block comment (gate parse would diverge)"
+    fi
+    for field in name version caps; do
+        count="$(grep -cE "^[[:space:]]*$field:" "$manifest" || true)"
+        [ "$count" = 1 ] || fail "$manifest has $count $field: fields (want 1)"
+    done
+done
+count="$(grep -cE '^[[:space:]]*entry:' package.blood || true)"
+[ "$count" = 0 ] || fail "package.blood has $count entry: fields (want 0)"
+count="$(grep -cE '^[[:space:]]*entry:' examples/package.blood || true)"
+[ "$count" = 1 ] || fail "examples/package.blood has $count entry: fields (want 1)"
 
 version="$(sed -nE 's/^[[:space:]]*version:[[:space:]]*"([^"]+)".*/\1/p' package.blood | head -1)"
 [ -n "$version" ] || fail "no version in package.blood"
@@ -62,6 +78,8 @@ esac
 example_version="$(sed -nE 's/^[[:space:]]*version:[[:space:]]*"([^"]+)".*/\1/p' examples/package.blood | head -1)"
 [ "$example_version" = "$version" ] \
     || fail "examples version $example_version != package version $version"
+count="$(grep -cE 'TOOL_VERSION: str =' release.blood || true)"
+[ "$count" = 1 ] || fail "release.blood has $count TOOL_VERSION definitions (want 1)"
 grep -Eq "TOOL_VERSION: str = \"$version\"" release.blood \
     || fail "TOOL_VERSION in release.blood != package version $version"
 
@@ -72,15 +90,31 @@ if [ -z "$expected_tag" ]; then expected_tag="v$version"; fi
 # --- changelog: empty Unreleased, top release heading is this version
 heading_tmp="$(mktemp)"
 trap 'rm -f "$heading_tmp"' EXIT
+# Unreleased must exist exactly once, in canonical form, and be
+# empty: any non-blank line that is not a subsection heading —
+# "- ", "* ", "+ ", indented, or numbered bullets, prose, link
+# definitions — is unreleased content, not just "- " at column 0.
 awk '
-    /^## \[Unreleased\]/ { in_unreleased=1; next }
+    /^## \[Unreleased\][[:space:]]*$/ { unrel++; in_unreleased=1; next }
+    /^## Unreleased/ { unrel = 99; next }
     /^## \[/ {
-        if (in_unreleased && bullet) exit 3
-        print; exit
+        in_unreleased = 0
+        if (top == "") top = $0
+        next
     }
-    in_unreleased && /^- / { bullet=1 }
-' CHANGELOG.md > "$heading_tmp" || fail "Unreleased section is not empty (fold it into $version or bump)"
-top_heading="$(cat "$heading_tmp")"; rm -f "$heading_tmp"; trap - EXIT
+    in_unreleased && NF {
+        if ($0 !~ /^###[[:space:]]/) content = 1
+    }
+    END { print top; print unrel + 0; print content + 0 }
+' CHANGELOG.md > "$heading_tmp"
+top_heading="$(sed -n '1p' "$heading_tmp")"
+unrel_count="$(sed -n '2p' "$heading_tmp")"
+unrel_content="$(sed -n '3p' "$heading_tmp")"
+rm -f "$heading_tmp"; trap - EXIT
+[ "$unrel_count" = 1 ] \
+    || fail "CHANGELOG must have exactly one canonical ## [Unreleased] section (found $unrel_count)"
+[ "$unrel_content" = 0 ] \
+    || fail "Unreleased section is not empty (fold it into $version or bump)"
 case "$top_heading" in
     "## [$version]"*) ;;
     *) fail "top changelog release heading '$top_heading' != ## [$version]" ;;
@@ -92,7 +126,7 @@ for f in workspace.blood .github/workflows/ci.yml README.md CHANGELOG.md; do
 done
 
 # --- CI supply-chain pins: action by full SHA, installer by
-# checksum, runner image pinned; a mutable tag or curl|sh fails.
+# checksum, runner image pinned; a mutable tag or curl-pipe-sh fails.
 grep -Fq "actions/checkout@11d5960a326750d5838078e36cf38b85af677262" .github/workflows/ci.yml \
     || fail "ci.yml does not pin actions/checkout by full SHA"
 if grep -Eq 'uses:[[:space:]]*[^[:space:]]+@v[0-9]' .github/workflows/ci.yml; then
@@ -108,10 +142,20 @@ fi
 if grep -Fq 'ubuntu-latest' .github/workflows/ci.yml; then
     fail "ci.yml uses the mutable ubuntu-latest runner"
 fi
+grep -Eq '^[[:space:]]*runs-on:[[:space:]]*ubuntu-24\.04[[:space:]]*$' .github/workflows/ci.yml \
+    || fail "ci.yml runner is not pinned to ubuntu-24.04"
+other_workflows="$(find .github/workflows -type f ! -name 'ci.yml' 2>/dev/null || true)"
+[ -z "$other_workflows" ] \
+    || fail "unpinned workflow file(s) present: $other_workflows"
+other_actions="$(grep -E 'uses:' .github/workflows/ci.yml | grep -v 'actions/checkout@11d5960a326750d5838078e36cf38b85af677262' || true)"
+[ -z "$other_actions" ] \
+    || fail "ci.yml uses an action other than the pinned checkout: $other_actions"
 # Toolchain claim must live inside the top release section, not
 # float at the end of the file where the next release inherits it.
-awk -v ver="$version" '
-    $0 ~ "^## \\[ " ver "\\]" { next }
+# Dots in the version are literal, not regex wildcards:
+# "0.1.0" must not match a "0x1y0" heading.
+version_re="$(printf '%s' "$version" | sed 's/\./\\\\./g')"
+awk -v ver="$version_re" '
     /^## \[/ { if (in_top) exit; if ($0 ~ "^## \\[" ver "\\]") in_top=1; next }
     in_top && /0\.0\.28/ { found=1 }
     END { exit(found ? 0 : 1) }
@@ -121,8 +165,13 @@ awk -v ver="$version" '
 # or the README honestly states no tag exists yet (pre-approval
 # state: claiming a copyable @v$version pin would be false).
 # A stale pin for a different version fails either way.
-stale_pin="$(grep -oE '@v[0-9]+\.[0-9]+\.[0-9]+' README.md | sort -u | grep -v "^@v$version\$" || true)"
+# Any version-shaped pin (@v1, @v0.1, @v0.1.0-rc.1) other than
+# the exact release tag is stale; branch pins are mutable.
+stale_pin="$(grep -oE '@v[0-9][A-Za-z0-9.+-]*' README.md | sort -u | grep -v "^@v$version\$" || true)"
 [ -z "$stale_pin" ] || fail "README.md pins other tag(s): $stale_pin"
+if grep -Eq '(blood pkg add|github:)[^`[:space:]]*@(main|master|develop|HEAD)([^A-Za-z0-9_-]|$)' README.md; then
+    fail "README.md install pin uses a mutable branch"
+fi
 if ! grep -Fq "@v$version" README.md; then
     grep -Fq "not tagged or published yet" README.md \
         && grep -Fq "development version $version" README.md \
@@ -153,13 +202,42 @@ if find . -type l -not -path './.git/*' -not -path './.blood/*' \
         -not -path './examples/.blood/*' | grep -q .; then
     fail "symlink in package tree (SHA256SUMS cannot cover it)"
 fi
+# FIFO/device/socket entries are invisible to find -type f and
+# would ship uncovered (or block a reader): refuse them.
+if find . \( -type p -o -type s -o -type b -o -type c \) \
+        -not -path './.git/*' -not -path './.blood/*' \
+        -not -path './examples/.blood/*' | grep -q .; then
+    fail "special file (FIFO/device/socket) in package tree"
+fi
+# Hash through an opened fd whose target is verified to be the
+# repo file itself: a path swapped for a symlink between the
+# file-list scan and hashing cannot redirect the digest to an
+# external target under a repo name.
+repo_root="$(pwd -P)"
+hash_file() {
+    local f="$1" target digest
+    [ -f "$f" ] && [ ! -L "$f" ] || return 1
+    exec 3<"$f" || return 1
+    target="$(readlink "/proc/self/fd/3" 2>/dev/null || echo "")"
+    case "$target" in
+        "$repo_root/$f"|"$repo_root/$f (deleted)") ;;
+        *) exec 3<&-; return 1 ;;
+    esac
+    digest="$(sha256sum <&3 | awk '{print $1}')"
+    exec 3<&-
+    [ -n "$digest" ] || return 1
+    printf '%s' "$digest"
+}
 bad_name="$(list_files | grep -E '[[:space:]]|^-' || true)"
 [ -z "$bad_name" ] || fail "filename with whitespace or leading dash: $bad_name"
 if [ "$write_checksums" = 1 ]; then
     [ ! -L SHA256SUMS ] || fail "SHA256SUMS is a symlink"
     sums_tmp="$(mktemp ./SHA256SUMS.tmp.XXXXXX)"
     trap 'rm -f "$sums_tmp"' EXIT
-    list_files | while IFS= read -r f; do sha256sum -- "$f"; done > "$sums_tmp"
+    list_files | while IFS= read -r f; do
+        digest="$(hash_file "$f")" || { echo "release-gate: FAIL: cannot hash $f" >&2; exit 1; }
+        printf '%s  %s\n' "$digest" "$f"
+    done > "$sums_tmp"
     mv "$sums_tmp" SHA256SUMS
     trap - EXIT
     echo "release-gate: wrote SHA256SUMS ($(wc -l < SHA256SUMS) files)"
@@ -175,7 +253,20 @@ if [ "$listed" != "$actual" ]; then
     diff <(printf '%s\n' "$listed") <(printf '%s\n' "$actual") >&2 || true
     fail "SHA256SUMS is incomplete or stale (regenerate with --write-checksums)"
 fi
-sha256sum -c SHA256SUMS >/dev/null || fail "sha256sum -c SHA256SUMS failed"
+# Verify each entry through hash_file (fd-pinned) instead of
+# sha256sum -c reopening paths by name.
+while IFS= read -r line || [ -n "$line" ]; do
+    case "$line" in
+        [0-9a-f][0-9a-f]*"  "*) ;;
+        *) fail "SHA256SUMS line is malformed: $line" ;;
+    esac
+    want="${line%%  *}"
+    name="${line#*  }"
+    [ "${#want}" = 64 ] || fail "SHA256SUMS digest is malformed: $line"
+    case "$want" in *[!0-9a-f]*) fail "SHA256SUMS digest is malformed: $line" ;; esac
+    got="$(hash_file "$name")" || fail "cannot hash $name for SHA256SUMS verification"
+    [ "$got" = "$want" ] || fail "SHA256SUMS digest mismatch for $name"
+done < SHA256SUMS
 
 # --- optional: tests, example, clean consumer (vendored library)
 if [ "$with_tests" = 1 ]; then

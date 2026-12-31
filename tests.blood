@@ -71,7 +71,8 @@ test "manifest is sorted gnu format" {
 
 test "manifest parse roundtrip and binary marker" {
     let manifest = ok_str(checksums_manifest(artifacts()))
-    let parsed = parse_checksums_manifest("# release checksums\n\n${manifest}")
+    assert parse_checksums_manifest("# release checksums\n${manifest}") is .Err(_)
+    let parsed = parse_checksums_manifest(manifest)
     assert parsed is .Ok(v) && v.len() == 3 && v[0].name == "README.md"
     let binary = "${sha256_hex_str("abc")} *dist/b.zip\r\n"
     let parsed2 = parse_checksums_manifest(binary)
@@ -274,7 +275,7 @@ test "dsse pae and envelope" {
     let pae = dsse_pae(DSSE_PAYLOAD_TYPE, bytes_of("{}"))
     let pae_text = std.bytes.Bytes.new()
     pae_text.push_bytes(pae)
-    assert (pae_text.to_str() ?? "") == "DSSEv1 28 application/vnd.in-toto+json 2 {}"
+    assert bytes_str_or(pae_text, "invalid") == "DSSEv1 28 application/vnd.in-toto+json 2 {}"
     let sig = DsseSignature.new("key-1", base64_encode(bytes_of("signature-bytes-signature-bytes-signature-bytes-signature-bytes!")))
     let envelope = ok_str(provenance_envelope_json(provenance_fixture(), [sig]))
     assert json_is_valid(envelope)
@@ -888,7 +889,7 @@ test "negative: dsse payload type is pinned to in-toto" {
 fn r2_utf8(bs: Vec<u8>) -> str {
     let buf = std.bytes.Bytes.new()
     for b in bs { buf.push_byte(b) }
-    buf.to_str() ?? ""
+    bytes_str_or(buf, "\u{fffd}")
 }
 
 fn r2_encoded_forms() -> Vec<str> {
@@ -1043,7 +1044,7 @@ test "negative: changelog reference links and preplanted definitions" {
     // with no definition, and footnotes stay legal.
     let compare = "# Changelog\n\n## [Unreleased]\n\n## [1.2.0] - 2026-12-01\n\n[1.2.0]: https://github.com/example/app/compare/v1.1.0...v1.2.0\n[^1]: A footnote.\n"
     let bracket: Vec<ChangeEntry> = [
-        ChangeEntry.new("Fixed", "Fixed [parser] crash [^1].")]
+        ChangeEntry.new("Fixed", "Fixed \\[parser\\] crash [^1].")]
     assert changelog_insert(compare, "1.3.0", "2026-12-31", bracket)
         is .Ok(_)
 }
@@ -1308,4 +1309,303 @@ test "negative audit: changelog link leading space scheme refused" {
         ChangeEntry.new("Added", "Docs at [guide]( https://example.com/guide )."),
     ]
     assert changelog_section("1.3.0", "2026-12-31", ok_entries) is .Ok(_)
+}
+
+// ---------- audit 2026-12-31: BLOODSTACK-RELEASE-01..11 ----------
+
+test "audit01: changelog link entity scheme refused" {
+    for bad_text in ["Click [x](&#106;avascript:alert(1)) now.",
+        "Click [x](javascript&#58;alert(1)) now.",
+        "Click [x](&#x6a;avascript:alert(1)) now.",
+        "Click [x](java&#9;script:alert(1)) now.",
+        "Click [x]( <&#106;avascript:alert(1)>) now.",
+        "Click [x](&Tab;javascript:alert(1)) now.",
+        "Click [x](file:///etc/passwd) now.",
+        "Click [x]( file:///etc/passwd) now.",
+        "Click [x](&#102;ile:///etc/passwd) now.",
+        "Click [x](file\\:///etc/passwd) now.",
+        "Click [x](/\\evil.example.com/x) now."] {
+        let bad: Vec<ChangeEntry> = [ChangeEntry.new("Added", bad_text.clone())]
+        assert changelog_section("1.3.0", "2026-12-31", bad) is .Err(_)
+    }
+    // Entity-encoded definition destination is refused on insert.
+    let entries: Vec<ChangeEntry> = [ChangeEntry.new("Added", "New thing.")]
+    let doc = "# Changelog\n\n## [Unreleased]\n\n## [1.2.0] - 2026-12-01\n\n[x]: javascript&#58;alert(1)\n"
+    assert changelog_insert(doc, "1.3.0", "2026-12-31", entries) is .Err(_)
+    let ok: Vec<ChangeEntry> = [
+        ChangeEntry.new("Added", "Docs at [guide](<https://example.com/guide>) and [q](https://example.com/?a=1&b=2)."),
+    ]
+    assert changelog_section("1.3.0", "2026-12-31", ok) is .Ok(_)
+}
+
+test "audit02: changelog raw html any tag refused, code span ok" {
+    for bad_text in ["<details/open/ontoggle=alert(1)> shipped.",
+        "<a/href=\"&#106;avascript:alert(1)\">x</a> shipped.",
+        "Fixed <b>bold</b> rendering.",
+        "<math><mtext><mglyph><style><!--</style><img title=\"--><img src=1 onerror=alert(1)>\">",
+        "<input autofocus onfocus=alert(1)> shipped.",
+        "<!-- comment --> shipped.",
+        "</details> shipped.",
+        "<https://example.com> autolink is fine but <javascript:alert(1)> is not."] {
+        let bad: Vec<ChangeEntry> = [ChangeEntry.new("Added", bad_text.clone())]
+        assert changelog_section("1.3.0", "2026-12-31", bad) is .Err(_)
+    }
+    for ok_text in ["Use `<details/open/ontoggle=alert(1)>` literally.",
+        "Compare a < b and c <= d, x <3 y.",
+        "Escaped \\<b\\> stays text.",
+        "Docs at <https://example.com/guide> now.",
+        "The `[x](javascript:alert(1))` form is refused."] {
+        let ok: Vec<ChangeEntry> = [ChangeEntry.new("Added", ok_text.clone())]
+        assert changelog_section("1.3.0", "2026-12-31", ok) is .Ok(_)
+    }
+}
+
+test "audit03: manifest mid-utf8 line is error not trap" {
+    let euros = ""
+    let i: u64 = 0
+    loop {
+        if i >= 23 { break }
+        euros.push("\u{20ac}")
+        i = i + 1
+    }
+    assert parse_checksums_manifest("${euros}\n") is .Err(_)
+    let mixed = "${sha256_hex_str("a")}  caf\u{e9}.txt\n"
+    assert parse_checksums_manifest(mixed) is .Ok(_)
+}
+
+test "audit06: changelog parser integrity" {
+    let entries: Vec<ChangeEntry> = [ChangeEntry.new("Added", "New thing.")]
+    // Shortcut reference in a standalone section: destination invisible.
+    let shortcut: Vec<ChangeEntry> = [ChangeEntry.new("Added", "See [guide] now.")]
+    assert changelog_section("1.3.0", "2026-12-31", shortcut) is .Err(_)
+    let escaped: Vec<ChangeEntry> = [ChangeEntry.new("Fixed", "Fixed \\[parser\\] crash [^1].")]
+    assert changelog_section("1.3.0", "2026-12-31", escaped) is .Ok(_)
+    // 4-backtick fence containing a 3-backtick line stays closed-over.
+    let fenced = "# Changelog\n\n## [Unreleased]\n\n## [1.2.0] - 2026-12-01\n\n````markdown\n```\n## [9.9.9] - 2027-01-01\n````\n\n- First.\n"
+    assert changelog_versions(fenced).len() == 1
+    assert changelog_insert(fenced, "1.3.0", "2026-12-31", entries) is .Ok(_)
+    // Indented code heading is not a release heading.
+    let indented = "# Changelog\n\n## [Unreleased]\n\n## [1.2.0] - 2026-12-01\n\n    ## [9.9.9] - 2027-01-01\n"
+    assert changelog_versions(indented).len() == 1
+    assert changelog_insert(indented, "1.3.0", "2026-12-31", entries) is .Ok(_)
+    // Setext underlines of any length, bracketed or bare.
+    for doc in ["# Changelog\n\n## [Unreleased]\n\n[1.2.0]\n-\n",
+        "# Changelog\n\n## [Unreleased]\n\n[1.2.0]\n--\n",
+        "# Changelog\n\n## [Unreleased]\n\nUnreleased\n---\n\n## [1.2.0] - 2026-12-01\n"] {
+        assert changelog_insert(doc.clone(), "1.3.0", "2026-12-31", entries) is .Err(_)
+    }
+    // Heading date suffix must be a real date, nothing else.
+    let bad_date = "# Changelog\n\n## [Unreleased]\n\n## [1.2.0] - not-a-date <script>\n"
+    assert changelog_insert(bad_date, "1.3.0", "2026-12-31", entries) is .Err(_)
+    assert changelog_versions(bad_date).len() == 0
+    // Unreleased draft: wrong subsection, duplicate draft, fenced
+    // bullet, and Unreleased after the latest release all refuse.
+    let wrong_section = "# Changelog\n\n## [Unreleased]\n\n### Fixed\n\n- New thing.\n\n## [1.2.0] - 2026-12-01\n"
+    assert changelog_insert(wrong_section, "1.3.0", "2026-12-31", entries) is .Err(_)
+    let dup_draft = "# Changelog\n\n## [Unreleased]\n\n### Added\n\n- New thing.\n- New thing.\n\n## [1.2.0] - 2026-12-01\n"
+    assert changelog_insert(dup_draft, "1.3.0", "2026-12-31", entries) is .Err(_)
+    let fenced_draft = "# Changelog\n\n## [Unreleased]\n\n### Added\n\n```\n- New thing.\n```\n\n## [1.2.0] - 2026-12-01\n"
+    assert changelog_insert(fenced_draft, "1.3.0", "2026-12-31", entries) is .Err(_)
+    let late_unreleased = "# Changelog\n\n## [1.2.0] - 2026-12-01\n\n## [Unreleased]\n\n### Added\n\n- New thing.\n"
+    assert changelog_insert(late_unreleased, "1.3.0", "2026-12-31", entries) is .Err(_)
+    let good_draft = "# Changelog\n\n## [Unreleased]\n\n### Added\n\n- New thing.\n\n## [1.2.0] - 2026-12-01\n"
+    assert changelog_insert(good_draft, "1.3.0", "2026-12-31", entries) is .Ok(_)
+    // Oversized existing document refuses instead of scanning forever.
+    let huge = "# Changelog\n\n"
+    let chunk = "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx"
+    let k: u64 = 0
+    loop {
+        if k >= 45000 { break }
+        huge.push(chunk)
+        k = k + 1
+    }
+    assert changelog_insert(huge, "1.3.0", "2026-12-31", entries) is .Err(_)
+}
+
+test "audit07: semver struct, breaking footer, package lexer" {
+    let forged = SemVer { major: 1, minor: 0, patch: 0,
+        prerelease: "x\n## [9.9.9]", build_metadata: "y z" }
+    assert format_semver(forged) == "1.0.0"
+    let fine = SemVer { major: 1, minor: 0, patch: 0,
+        prerelease: "rc.1", build_metadata: "build.5" }
+    assert format_semver(fine) == "1.0.0-rc.1+build.5"
+    // Quoted / fenced / indented BREAKING CHANGE is not a footer.
+    for msg in ["fix: tidy\n\n> BREAKING CHANGE: quoted example",
+        "fix: tidy\n\n```\nBREAKING CHANGE: fenced example\n```",
+        "fix: tidy\n\n    BREAKING CHANGE: indented example"] {
+        assert next_version("1.2.3", [msg.clone()]) is .Ok("1.2.4")
+    }
+    assert next_version("1.2.3", ["BREAKING CHANGE: subject only"]) is .Err(_)
+    assert next_version("1.2.3", ["fix: tidy\n\nBREAKING CHANGE: real footer"]) is .Ok("2.0.0")
+    // One-line Package and block-comment prefix parse; rewrite is
+    // byte-for-byte except the version, no added final newline.
+    let one_line = "Package { name: \"demo\", version: \"1.0.0\", caps: [] }"
+    assert package_version(one_line) is .Ok("1.0.0")
+    assert ok_str(set_package_version(one_line, "1.1.0"))
+        == "Package { name: \"demo\", version: \"1.1.0\", caps: [] }"
+    let commented = "Package {\n    /* pinned */ version: \"1.0.0\"\n}\n"
+    assert package_version(commented) is .Ok("1.0.0")
+    let no_newline = "Package {\n    version: \"1.0.0\"\n}"
+    assert ok_str(set_package_version(no_newline, "2.0.0"))
+        == "Package {\n    version: \"2.0.0\"\n}"
+}
+
+test "audit08: artifact percent and unicode traversal refused" {
+    for bad in ["%2e%2e%2fetc%2fpasswd", "a%2fb", "%2e%2e", "dist/%2e%2e/evil",
+        "a\u{ff0f}b.txt", "a\u{2215}b.txt", "a\u{2044}b.txt",
+        "\u{2025}/etc/passwd", "a\u{ff3c}b.txt", "\u{ff0e}\u{ff0e}/evil"] {
+        assert checksums_manifest([Artifact.new(bad.clone(), bytes_of("x"))]) is .Err(_)
+    }
+    // Duplicate folding: Greek, fullwidth, uppercase Latin-1.
+    let greek: Vec<Artifact> = [
+        Artifact.new("\u{391}lpha.txt", bytes_of("1")),
+        Artifact.new("\u{3b1}lpha.txt", bytes_of("2"))]
+    assert checksums_manifest(greek) is .Err(_)
+    let fullwidth: Vec<Artifact> = [
+        Artifact.new("\u{ff21}.txt", bytes_of("1")),
+        Artifact.new("a.txt", bytes_of("2"))]
+    assert checksums_manifest(fullwidth) is .Err(_)
+    let latin: Vec<Artifact> = [
+        Artifact.new("CAF\u{c9}.txt", bytes_of("1")),
+        Artifact.new("cafe.txt", bytes_of("2"))]
+    assert checksums_manifest(latin) is .Err(_)
+}
+
+test "audit09: checksum caps comments, sbom graph and licenses" {
+    // Comment and blank lines are not GNU manifest lines here.
+    let manifest = ok_str(checksums_manifest(artifacts()))
+    assert parse_checksums_manifest("# comment\n${manifest}") is .Err(_)
+    assert parse_checksums_manifest("\n${manifest}") is .Err(_)
+    // Artifact count cap applies before hashing work.
+    let many = Vec.new<Artifact>()
+    let i: u64 = 0
+    loop {
+        if i >= 10001 { break }
+        many.push(Artifact.new("dist/f${i}.bin", bytes_of("x")))
+        i = i + 1
+    }
+    assert checksum_entries(many) is .Err(_)
+    // Case-variant edge resolves to the component, output canonical.
+    let sbom = Sbom.new("app", "1.0.0", "2026-12-31T00:00:00Z")
+    let leaf = Component.new("Leaf", "1.0.0")
+    let top = Component.new("top", "1.0.0")
+    top.depends_on = ["leaf@1.0.0"]
+    sbom.components = [leaf, top]
+    let cdx = ok_str(sbom_cyclonedx_json(sbom))
+    assert cdx.contains("\"dependsOn\": [\"Leaf@1.0.0\"]")
+    let spdx = ok_str(sbom_spdx_json(sbom))
+    assert !spdx.contains("\"relatedSpdxElement\": \"\"")
+    // Root collision through a purl still collides.
+    let sbom2 = Sbom.new("app", "1.0.0", "2026-12-31T00:00:00Z")
+    let rootish = Component.new("app", "1.0.0")
+    rootish.purl = "pkg:generic/app@1.0.0"
+    sbom2.components = [rootish]
+    assert validate_sbom(sbom2) is .Err(_)
+    // NOASSERTION is not a CycloneDX license expression.
+    let sbom3 = Sbom.new("app", "1.0.0", "2026-12-31T00:00:00Z")
+    let unknown = Component.new("mystery", "1.0.0")
+    unknown.license = "NOASSERTION"
+    sbom3.components = [unknown]
+    let cdx3 = ok_str(sbom_cyclonedx_json(sbom3))
+    assert !cdx3.contains("\"expression\": \"NOASSERTION\"")
+    // Wider SPDX allowlist: real ids beyond the old subset pass.
+    for lic in ["CC-BY-4.0", "BSD-3-Clause-Clear", "Apache-1.1", "GFDL-1.3-or-later"] {
+        let s = Sbom.new("app", "1.0.0", "2026-12-31T00:00:00Z")
+        let c = Component.new("lib", "1.0.0")
+        c.license = lic.clone()
+        s.components = [c]
+        assert validate_sbom(s) is .Ok(_)
+    }
+    // SPDX namespace carries the full SHA-256, not 64 bits.
+    let spdx3 = ok_str(sbom_spdx_json(sbom3))
+    assert spdx3.contains("https://spdx.org/spdxdocs/app-1.0.0-")
+    let ns_at = (try spdx3.find("app-1.0.0-")).ok() ?? 0
+    assert spdx3[ns_at + 10..ns_at + 74].len() == 64
+}
+
+test "audit09b: sbom total edge cap" {
+    let sbom = Sbom.new("app", "1.0.0", "2026-12-31T00:00:00Z")
+    let comps = Vec.new<Component>()
+    let i: u64 = 0
+    loop {
+        if i >= 500 { break }
+        let c = Component.new("c${i}", "1.0.0")
+        let deps = Vec.new<str>()
+        let k: u64 = 1
+        loop {
+            if k > 100 || i + k >= 500 { break }
+            deps.push("c${i + k}@1.0.0")
+            k = k + 1
+        }
+        c.depends_on = deps
+        comps.push(c)
+        i = i + 1
+    }
+    sbom.components = comps
+    assert validate_sbom(sbom) is .Err(_)
+}
+
+test "audit10: uri host and scheme structure" {
+    for bad_uri in ["https://[not-an-ip]/x.tgz", "https://999.999.999.999/x.tgz",
+        "https://intranet/x.tgz", "https://localhost/x.tgz",
+        "https://builder.local/x.tgz", "https://192.168.1.10/x.tgz",
+        "https://10.0.0.5/x.tgz", "https://[::1]/x.tgz",
+        "https://[fe80::1]/x.tgz", "urn:x", "urn::nss", "pkg:generic",
+        "pkg:generic/", "https://example.123/x.tgz"] {
+        let p = provenance_fixture()
+        p.materials = [Material.new(bad_uri.clone(), sha256_hex_str("t"))]
+        assert validate_provenance(p) is .Err(_)
+    }
+    for ok_uri in ["https://[2606:4700:4700::1111]/x.tgz",
+        "https://8.8.8.8/x.tgz", "urn:isbn:9780132350884",
+        "pkg:generic/libfoo@2.0.1"] {
+        let p = provenance_fixture()
+        p.materials = [Material.new(ok_uri.clone(), sha256_hex_str("t"))]
+        assert validate_provenance(p) is .Ok(_)
+    }
+}
+
+test "audit11: dsse verified envelope, payload cap, material dup keys" {
+    let seed: [u8; 32] = [7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7,
+        7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7]
+    let public_key = vec_of_32(std.crypto.ed25519_public(seed))
+    let payload = bytes_of("{\"_type\":\"https://in-toto.io/Statement/v1\"}")
+    let pae = dsse_pae(DSSE_PAYLOAD_TYPE, payload)
+    let signature = base64_encode(std.crypto.ed25519_sign(seed, pae))
+    let sig = DsseSignature.new("key-1", signature)
+    assert dsse_verify_ed25519(payload, DSSE_PAYLOAD_TYPE, sig, public_key) is .Ok(_)
+    assert dsse_envelope_json_verified_ed25519(payload, DSSE_PAYLOAD_TYPE,
+        [sig], "key-1", public_key) is .Ok(_)
+    // Forged signature over a different payload refuses.
+    let forged = DsseSignature.new("key-1",
+        base64_encode(bytes_of("signature-bytes-signature-bytes-signature-bytes-signature-bytes!")))
+    assert dsse_verify_ed25519(payload, DSSE_PAYLOAD_TYPE, forged, public_key) is .Err(_)
+    assert dsse_envelope_json_verified_ed25519(payload, DSSE_PAYLOAD_TYPE,
+        [forged], "key-1", public_key) is .Err(_)
+    assert dsse_envelope_json_verified_ed25519(payload, DSSE_PAYLOAD_TYPE,
+        [DsseSignature.new("key-1", signature.clone())], "other-key", public_key) is .Err(_)
+    // Payload size cap.
+    let huge_payload = Vec.filled<u8>(16777217, 65)
+    assert dsse_envelope_json(huge_payload, DSSE_PAYLOAD_TYPE, [DsseSignature.new("key-1", signature.clone())]) is .Err(_)
+    // Material duplicates: path case differs = distinct; scheme/host
+    // case, default port, percent-unreserved, dot segments = same.
+    let p = provenance_fixture()
+    p.materials = [
+        Material.new("https://example.com/Path.tgz", sha256_hex_str("a")),
+        Material.new("https://example.com/path.tgz", sha256_hex_str("b"))]
+    assert validate_provenance(p) is .Ok(_)
+    for dup_pair in [
+        ["https://EXAMPLE.com:443/a.tgz", "https://example.com/a.tgz"],
+        ["https://example.com/%7Euser/a.tgz", "https://example.com/~user/a.tgz"],
+        ["https://example.com/x/../a.tgz", "https://example.com/a.tgz"]] {
+        let q = provenance_fixture()
+        q.materials = [
+            Material.new(dup_pair[0].clone(), sha256_hex_str("a")),
+            Material.new(dup_pair[1].clone(), sha256_hex_str("b"))]
+        assert validate_provenance(q) is .Err(_)
+    }
+    // Material duplicating the source under canonical form refuses.
+    let r = provenance_fixture()
+    r.materials = [Material.new("git+https://GITHUB.com/example/app", sha256_hex_str("a"))]
+    assert validate_provenance(r) is .Err(_)
 }

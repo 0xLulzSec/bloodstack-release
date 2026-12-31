@@ -2,10 +2,11 @@
 # CI smoke for bloodstack-release: example output verbatim, and a clean
 # consumer package running the README quick-start snippet
 # verbatim through a path dependency.
-# scripts/release-gate.sh is a CLI: its unknown-argument exit 2 is
-# pinned below. Its default run is NOT pinned here: adding this
-# ci-smoke.sh makes SHA256SUMS stale (completeness check), and
-# regenerating SHA256SUMS is a separate file change.
+# scripts/release-gate.sh is a CLI: its unknown-argument exit 2
+# and its default green run are pinned below, plus negative
+# gate cases on mutated copies (unreleased content, stale or
+# branch README pins, FIFO/symlink entries, duplicate manifest
+# fields, unpinned CI action).
 set -u
 export PATH="$HOME/.blood/bin:$PATH"
 BLOOD_BIN="${BLOOD_BIN:-blood}"
@@ -95,7 +96,7 @@ SPDX SBOM:
   "dataLicense": "CC0-1.0",
   "SPDXID": "SPDXRef-DOCUMENT",
   "name": "app-1.3.0",
-  "documentNamespace": "https://spdx.org/spdxdocs/app-1.3.0-7100ef0a01c27354",
+  "documentNamespace": "https://spdx.org/spdxdocs/app-1.3.0-15067e8a94c568b66c7a2a16e56e1c2308edb5e723c72085ca397a956244c2fb",
   "creationInfo": {
     "created": "2026-12-31T00:00:00Z",
     "creators": ["Tool: bloodstack-release-0.1.0"]
@@ -286,5 +287,44 @@ run_gate_newline_tag() { bash scripts/release-gate.sh $'v9.9.9\nrelease-gate: OK
 expect_rc 2 "release-gate newline tag" run_gate_newline_tag
 grep -q 'OK FAKE' "$TMP/err.txt" && ! grep -qx 'release-gate: OK FAKE' "$TMP/err.txt" \
   || { echo "SMOKE FAIL: release-gate newline tag forged an OK line"; cat "$TMP/err.txt"; fails=$((fails+1)); }
+
+# Release gate: green on the tree as shipped, red on each
+# mutated copy. Mutations are the audit bypasses: "* bullet"
+# unreleased content, @v0.1 / @main README pins, a FIFO the
+# file list cannot see, a duplicate version field the grep
+# parse would miss, and a mutable checkout tag.
+gate_copy() {
+  rm -rf "$TMP/gate"
+  mkdir -p "$TMP/gate"
+  cp -R "$PWD" "$TMP/gate/repo"
+  rm -rf "$TMP/gate/repo/.git" "$TMP/gate/repo/.blood" \
+    "$TMP/gate/repo/examples/.blood"
+}
+run_gate_copy() { (cd "$TMP/gate/repo" && bash scripts/release-gate.sh); }
+gate_copy
+expect_rc 0 "release-gate default green" run_gate_copy
+gate_copy
+sed -i 's/^## \[Unreleased\]$/## [Unreleased]\n\n### Added\n\n* sneaky/' \
+  "$TMP/gate/repo/CHANGELOG.md"
+expect_rc 1 "release-gate unreleased star bullet" run_gate_copy
+gate_copy
+printf 'blood pkg add github:x/y@v0.1\n' >> "$TMP/gate/repo/README.md"
+expect_rc 1 "release-gate stale README pin @v0.1" run_gate_copy
+gate_copy
+printf 'blood pkg add github:x/y@main\n' >> "$TMP/gate/repo/README.md"
+expect_rc 1 "release-gate branch README pin" run_gate_copy
+gate_copy
+mkfifo "$TMP/gate/repo/evil.fifo"
+expect_rc 1 "release-gate FIFO in tree" run_gate_copy
+gate_copy
+ln -s /etc/hostname "$TMP/gate/repo/evil-link"
+expect_rc 1 "release-gate symlink in tree" run_gate_copy
+gate_copy
+printf 'version: "9.9.9"\n' >> "$TMP/gate/repo/package.blood"
+expect_rc 1 "release-gate duplicate version field" run_gate_copy
+gate_copy
+sed -i 's|actions/checkout@11d5960a326750d5838078e36cf38b85af677262|actions/checkout@v4|' \
+  "$TMP/gate/repo/.github/workflows/ci.yml"
+expect_rc 1 "release-gate unpinned checkout" run_gate_copy
 echo "release smoke: $fails failure(s)"
 [ "$fails" -eq 0 ]

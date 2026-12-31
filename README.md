@@ -20,8 +20,9 @@ timestamps are errors, never silently repaired.
 - **Checksums manifests.** `checksums_manifest` emits GNU coreutils
   format (`<sha256>  <name>`, sorted by name) that `sha256sum -c`
   verifies directly. `parse_checksums_manifest` is the strict
-  inverse (lowercase digests, `  ` or ` *` separators, `#` comments
-  and CRLF accepted, duplicates and unsafe names refused), and
+  inverse (lowercase digests, `  ` or ` *` separators, CRLF
+  accepted, blank/comment lines, duplicates, and unsafe names
+  refused), and
   `verify_checksums` compares a manifest against the artifacts
   actually present, reporting matched / mismatched / missing /
   extra by name.
@@ -44,8 +45,12 @@ timestamps are errors, never silently repaired.
   and its git commit), and `runDetails` (builder id, invocation id,
   start/finish times). `dsse_pae` computes the exact DSSE
   pre-authentication bytes to sign, and `dsse_envelope_json` /
-  `provenance_envelope_json` package the signed payload. Signing
-  and signature verification stay with the caller and its key.
+  `provenance_envelope_json` package the signed payload.
+  Packaging is not verification: `dsse_verify_ed25519` and
+  `dsse_envelope_json_verified_ed25519` check an Ed25519
+  signature over the PAE against the signer's public key and
+  refuse to package a signature that does not verify. Signing
+  and key management stay with the caller.
 - **Versioning.** Strict SemVer 2.0.0 parsing (optional leading
   `v`), precedence comparison including the prerelease chain
   (build metadata ignored, per spec), an additive
@@ -79,6 +84,7 @@ add it as a path dependency in `package.blood` (path dependencies
 outside the checkout are refused by the toolchain). No capabilities
 are required by the library itself; the demo entry point uses
 `Stdio`.
+
 
 ```blood
 Dep { name: "bloodstack_release", source: .Path { path: "../bloodstack-release" }, caps: [] }
@@ -142,10 +148,11 @@ a real one.
   `Apache-2.0 OR MIT`); they are emitted as CycloneDX license
   expressions and SPDX `licenseConcluded` values.
   `NOASSERTION`/`NONE` are standalone values only, never part of
-  an expression; `LicenseRef-`/`DocumentRef-...:LicenseRef-`
+  an expression (and are omitted from CycloneDX, where they are
+  not license expressions); `LicenseRef-`/`DocumentRef-...:LicenseRef-`
   suffixes must be real idstrings; redundant or deeply nested
   parentheses are refused.
-- The package does not sign or verify signatures, fetch dependency
+- The package does not sign, fetch dependency
   metadata, or walk a filesystem. It formats and validates what
   the caller gives it; key management and artifact collection are
   the caller's responsibility. Envelope packaging does refuse empty
@@ -201,28 +208,40 @@ Inputs that used to slip through are now refused:
   requires existing versions in descending order and the new
   version newer than the latest release, and refuses Unreleased
   draft content that is not among the release entries instead
-  of deleting or splicing it. Entries refuse raw HTML,
-  `javascript:`/`data:` links, reference-style links
-  (`[text][label]`), and link-definition entries; insertion
-  refuses pre-planted definitions for the new version or
-  `Unreleased` (even over https), duplicate definitions,
-  unsafe-scheme definitions, and shortcut references that
-  resolve through a pre-existing definition. Ordinary compare
+  of deleting or splicing it. Entries refuse any raw HTML tag
+  (not a denylist), unsafe link schemes in any spacing, angle,
+  entity, or backslash form (`javascript:`, `data:`, `file:`),
+  reference-style and shortcut links (`[text][label]`,
+  `[guide]` — bracketed prose must be escaped or in a code
+  span, where it renders literally), and link-definition
+  entries; insertion refuses pre-planted definitions for the
+  new version or `Unreleased` (even over https), duplicate
+  definitions, and unsafe-scheme definitions. Ordinary compare
   links for old releases stay legal.
 - Prerelease bumping increments numeric identifiers of any
   magnitude exactly (no overflow downgrade).
 - `package_version` / `set_package_version` ignore `version:`
-  lines inside string literals, comments, and nested blocks
+  fields inside string literals, comments, and nested blocks
   (such as a `Dep { ... }`); only the top-level `Package`
-  version counts. Unterminated strings/comments, string
+  version counts, in one-line and comment-prefixed forms too.
+  Rewriting preserves the manifest byte for byte except the
+  version string. Unterminated strings/comments, string
   interpolation, and unbalanced braces are errors.
 - DSSE envelopes accept only the
-  `application/vnd.in-toto+json` payload type.
+  `application/vnd.in-toto+json` payload type and payloads up
+  to 16 MiB; use the verified-envelope entry point when the
+  envelope will be treated as an attestation.
+- Artifact names refuse percent-encoding and Unicode path
+  lookalikes (fullwidth/division slash, dot leaders); duplicate
+  detection folds Greek, Cyrillic, fullwidth, and Latin case.
+- Provenance URIs refuse single-label, internal, and reserved
+  hosts, private/reserved IP addresses, malformed IPv6
+  literals, and unstructured `urn:`/`pkg:` suffixes.
 
 ## Development
 
 ```bash
-blood test --release    # 57 tests
+blood test --release    # 67 tests
 cd examples && blood run     # miniature release pipeline demo
 scripts/release-gate.sh --with-tests
 ```
