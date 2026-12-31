@@ -9,6 +9,16 @@ The format follows Keep a Changelog, and versions follow semantic versioning.
 
 ### Security
 
+- Audit fixes: invalid UTF-8 escapes (`\uD800`, `%C0%AF`,
+  `%F4%90%80%80`, `&#55296;`) no longer void the whole scanned
+  value and blind the credential scanner — `cred_sanitize`
+  now validates strict UTF-8; changelog entry links with a
+  leading space/tab or angle form (`[x]( //host)`,
+  `[x]( javascript:...)`, `[x](<//host>)`) are refused
+  instead of yielding an empty destination that skipped the
+  scheme checks; `SHA256SUMS` regenerated and no longer
+  lists `.github/workflows/ci.yml` (see RELEASE-GATE.md).
+
 - Differential-probe hardening, fail-closed (breaking for inputs
   that previously slipped through): checksum artifact names
   refuse shell/glob characters and spaces (`*evil`, `a b.txt`)

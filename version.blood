@@ -763,7 +763,24 @@ priv fn entries_changelog_error(entries: Vec<ChangeEntry>) -> str {
             let at = (try rest.find("](")).ok()
             if at is .None { break }
             let dest_full = rest[(at ?? 0) + 2..rest.len()].clone()
-            let dest = dest_full.split(")")[0].split(" ")[0].trim().clone()
+            // Trim before splitting: "[x]( //host)" and
+            // "[x]( javascript:...)" used to yield dest == ""
+            // and skip the scheme/protocol-relative checks.
+            // The angle form "[x](<dest>)" unwraps first, since
+            // its destination may itself contain ")".
+            let dest_trim = dest_full.trim()
+            let dest = if dest_trim.starts_with("<") {
+                let close = (try dest_trim.find(">")).ok()
+                if close is .Some(close_at) && close_at > 1 {
+                    dest_trim[1..close_at].trim().clone()
+                } else {
+                    dest_trim.split(")")[0].split(" ")[0]
+                        .split("\t")[0].trim().clone()
+                }
+            } else {
+                dest_trim.split(")")[0].split(" ")[0]
+                    .split("\t")[0].trim().clone()
+            }
             if dest.starts_with("//") {
                 return "changelog entry link is protocol-relative: ${text}"
             }

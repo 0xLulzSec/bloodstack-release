@@ -98,7 +98,12 @@ priv fn cred_hex_value(b: u8) -> i64 {
 }
 
 priv fn cred_push_utf8(mut buf: std.bytes.Bytes, cp: u64) {
-    if cp < 128 {
+    if (cp >= 55296 && cp <= 57343) || cp > 1114111 {
+        // Surrogate / out-of-range escape (\uD800, &#55296;):
+        // a separator, never invalid UTF-8 bytes that would
+        // void the whole scanned value.
+        buf.push_byte(32)
+    } else if cp < 128 {
         buf.push_byte(cp.to_u8())
     } else if cp < 2048 {
         buf.push_byte((192 + cp / 64).to_u8())
@@ -128,8 +133,11 @@ priv fn cred_sanitize(bs: Vec<u8>) -> str {
             i = i + 1
             continue
         }
-        let need: u64 = if b >= 240 { 4 } else if b >= 224 { 3 }
-            else if b >= 192 { 2 } else { 0 }
+        // Strict UTF-8 lead ranges: 0xC0/0xC1 (overlong) and
+        // 0xF5..0xFF (above U+10FFFF) are never valid leads.
+        let need: u64 = if b >= 194 && b <= 223 { 2 }
+            else if b >= 224 && b <= 239 { 3 }
+            else if b >= 240 && b <= 244 { 4 } else { 0 }
         let ok = need > 0 && i + need <= bs.len()
         let j: u64 = 1
         loop {
@@ -137,6 +145,20 @@ priv fn cred_sanitize(bs: Vec<u8>) -> str {
             let cb = bs[i + j]
             if cb < 128 || cb > 191 { ok = false }
             j = j + 1
+        }
+        // Second-byte ranges reject the remaining invalid forms
+        // a shape-only check passes: overlong E0/F0 sequences,
+        // UTF-16 surrogates (ED A0..ED BF), and code points above
+        // U+10FFFF (F4 90..). Passing any of them through made
+        // buf.to_str() fail and return "" for the whole value,
+        // blinding the credential scan (audit bypass).
+        if ok && need >= 3 {
+            let second = bs[i + 1]
+            if (b == 224 && second < 160) || (b == 237 && second > 159)
+                || (b == 240 && second < 144)
+                || (b == 244 && second > 143) {
+                ok = false
+            }
         }
         if ok {
             let k: u64 = 0

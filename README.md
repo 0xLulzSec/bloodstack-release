@@ -80,6 +80,28 @@ outside the checkout are refused by the toolchain). No capabilities
 are required by the library itself; the demo entry point uses
 `Stdio`.
 
+
+```blood
+Dep { name: "bloodstack_release", source: .Path { path: "../bloodstack-release" }, caps: [] }
+```
+
+Path dependencies must be workspace members: put a `workspace.blood`
+at the common ancestor of your project and the clone, declaring both
+(a bare `../bloodstack-release` path dependency without it is refused by the
+toolchain):
+
+```blood
+Workspace {
+    members: ["app", "bloodstack-release"]
+    toolchain: "0.0.28"
+}
+```
+
+That is, `app/` (your project; replace `app` with its directory name)
+sits next to `bloodstack-release/` under that ancestor, and the `Dep` above goes in
+`app/package.blood`. If your layout differs, adjust the member names
+and the `Dep` path together so both still resolve to workspace members.
+
 ## Usage
 
 ```blood
@@ -201,7 +223,7 @@ Inputs that used to slip through are now refused:
 ## Development
 
 ```bash
-blood test --release    # 55 tests
+blood test --release    # 57 tests
 cd examples && blood run     # miniature release pipeline demo
 scripts/release-gate.sh --with-tests
 ```
