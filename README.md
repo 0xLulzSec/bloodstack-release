@@ -76,7 +76,7 @@ lives in `examples/`. It is **not tagged or published yet** — the
 local release gate is prepared (see [RELEASE-GATE.md](RELEASE-GATE.md))
 and the publish path after final approval is git tag → bloodbank →
 blood.supply. No release tag exists yet for this package (local
-development version 0.1.0), so there is no pinned
+development version 0.1.1), so there is no pinned
 `blood pkg add github:…@vX.Y.Z` install to copy today.
 
 Vendor the package inside your checkout as a workspace member and

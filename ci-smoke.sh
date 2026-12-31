@@ -47,7 +47,7 @@ CycloneDX SBOM:
   "version": 1,
   "metadata": {
     "timestamp": "2026-12-31T00:00:00Z",
-    "tools": [{"vendor": "bloodstack", "name": "bloodstack-release", "version": "0.1.0"}],
+    "tools": [{"vendor": "bloodstack", "name": "bloodstack-release", "version": "0.1.1"}],
     "component": {
       "type": "application",
       "bom-ref": "app@1.3.0",
@@ -99,7 +99,7 @@ SPDX SBOM:
   "documentNamespace": "https://spdx.org/spdxdocs/app-1.3.0-15067e8a94c568b66c7a2a16e56e1c2308edb5e723c72085ca397a956244c2fb",
   "creationInfo": {
     "created": "2026-12-31T00:00:00Z",
-    "creators": ["Tool: bloodstack-release-0.1.0"]
+    "creators": ["Tool: bloodstack-release-0.1.1"]
   },
   "packages": [
     {

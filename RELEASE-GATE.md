@@ -13,7 +13,7 @@ Publish path (after the owner's single final approval):
 
 ```bash
 scripts/release-gate.sh              # verify tag/checksum/library gate
-scripts/release-gate.sh v0.1.0 --with-tests
+scripts/release-gate.sh v0.1.1 --with-tests
 scripts/release-gate.sh --write-checksums   # regenerate SHA256SUMS locally
 ```
 

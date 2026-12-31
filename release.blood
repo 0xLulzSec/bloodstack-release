@@ -29,7 +29,7 @@ namespace bloodstack_release
 
 // Single source for the tool version stamped into SBOMs. The local
 // release gate fails if this drifts from package.blood.
-pub const TOOL_VERSION: str = "0.1.0"
+pub const TOOL_VERSION: str = "0.1.1"
 
 pub fn bytes_of(s: str) -> Vec<u8> {
     std.bytes.of_str(s)
