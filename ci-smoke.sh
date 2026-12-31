@@ -276,5 +276,15 @@ run_gate_bogus() { bash scripts/release-gate.sh --bogus; }
 expect_rc 2 "release-gate unknown argument" run_gate_bogus
 grep -qx 'release-gate: unknown argument: --bogus' "$TMP/err.txt" \
   || { echo "SMOKE FAIL: release-gate unknown-argument message"; cat "$TMP/err.txt"; fails=$((fails+1)); }
+# r3: release-gate argument injection: duplicate tag/flag and
+# a newline-bearing tag are usage errors (2), never a forged OK.
+run_gate_dup_tag() { bash scripts/release-gate.sh v9.9.9 v0.1.0; }
+expect_rc 2 "release-gate duplicate tag" run_gate_dup_tag
+run_gate_dup_flag() { bash scripts/release-gate.sh --with-tests --with-tests; }
+expect_rc 2 "release-gate duplicate flag" run_gate_dup_flag
+run_gate_newline_tag() { bash scripts/release-gate.sh $'v9.9.9\nrelease-gate: OK FAKE'; }
+expect_rc 2 "release-gate newline tag" run_gate_newline_tag
+grep -q 'OK FAKE' "$TMP/err.txt" && ! grep -qx 'release-gate: OK FAKE' "$TMP/err.txt" \
+  || { echo "SMOKE FAIL: release-gate newline tag forged an OK line"; cat "$TMP/err.txt"; fails=$((fails+1)); }
 echo "release smoke: $fails failure(s)"
 [ "$fails" -eq 0 ]

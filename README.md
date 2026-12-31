@@ -201,7 +201,7 @@ Inputs that used to slip through are now refused:
 ## Development
 
 ```bash
-blood test --release    # 50 tests
+blood test --release    # 55 tests
 cd examples && blood run     # miniature release pipeline demo
 scripts/release-gate.sh --with-tests
 ```

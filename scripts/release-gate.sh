@@ -18,10 +18,24 @@ with_tests=0
 write_checksums=0
 for arg in "$@"; do
     case "$arg" in
-        --with-tests) with_tests=1 ;;
-        --write-checksums) write_checksums=1 ;;
-        v*) expected_tag="$arg" ;;
-        *) echo "release-gate: unknown argument: $arg" >&2; exit 2 ;;
+        --with-tests)
+            [ "$with_tests" = 0 ] || { echo "release-gate: duplicate argument: --with-tests" >&2; exit 2; }
+            with_tests=1 ;;
+        --write-checksums)
+            [ "$write_checksums" = 0 ] || { echo "release-gate: duplicate argument: --write-checksums" >&2; exit 2; }
+            write_checksums=1 ;;
+        v[0-9]*.[0-9]*.[0-9]*)
+            # One strict semver tag only. A loose v* tag carrying
+            # a newline/ESC would forge gate output in logs
+            # ("v9.9.9\nrelease-gate: OK FAKE"), and a second tag
+            # must not silently override the first.
+            case "$arg" in
+                *[!0-9A-Za-z.+-]*)
+                    printf 'release-gate: malformed tag argument: %q\n' "$arg" >&2; exit 2 ;;
+            esac
+            [ -z "$expected_tag" ] || { echo "release-gate: duplicate tag argument" >&2; exit 2; }
+            expected_tag="$arg" ;;
+        *) printf 'release-gate: unknown argument: %q\n' "$arg" >&2; exit 2 ;;
     esac
 done
 
@@ -40,6 +54,11 @@ grep -Eq '^[[:space:]]*entry:' examples/package.blood \
 
 version="$(sed -nE 's/^[[:space:]]*version:[[:space:]]*"([^"]+)".*/\1/p' package.blood | head -1)"
 [ -n "$version" ] || fail "no version in package.blood"
+case "$version" in
+    [0-9]*.[0-9]*.[0-9]*) case "$version" in *[!0-9A-Za-z.+-]*)
+        fail "version in package.blood is not plain semver" ;; esac ;;
+    *) fail "version in package.blood is not plain semver" ;;
+esac
 example_version="$(sed -nE 's/^[[:space:]]*version:[[:space:]]*"([^"]+)".*/\1/p' examples/package.blood | head -1)"
 [ "$example_version" = "$version" ] \
     || fail "examples version $example_version != package version $version"
@@ -51,6 +70,8 @@ if [ -z "$expected_tag" ]; then expected_tag="v$version"; fi
     || fail "tag $expected_tag != manifest version v$version"
 
 # --- changelog: empty Unreleased, top release heading is this version
+heading_tmp="$(mktemp)"
+trap 'rm -f "$heading_tmp"' EXIT
 awk '
     /^## \[Unreleased\]/ { in_unreleased=1; next }
     /^## \[/ {
@@ -58,8 +79,8 @@ awk '
         print; exit
     }
     in_unreleased && /^- / { bullet=1 }
-' CHANGELOG.md > /tmp/.bs-gate-heading.$$ || fail "Unreleased section is not empty (fold it into $version or bump)"
-top_heading="$(cat /tmp/.bs-gate-heading.$$)"; rm -f /tmp/.bs-gate-heading.$$
+' CHANGELOG.md > "$heading_tmp" || fail "Unreleased section is not empty (fold it into $version or bump)"
+top_heading="$(cat "$heading_tmp")"; rm -f "$heading_tmp"; trap - EXIT
 case "$top_heading" in
     "## [$version]"*) ;;
     *) fail "top changelog release heading '$top_heading' != ## [$version]" ;;
@@ -96,25 +117,49 @@ awk -v ver="$version" '
     END { exit(found ? 0 : 1) }
 ' CHANGELOG.md || fail "CHANGELOG top section [$version] has no toolchain 0.0.28 line"
 
-# --- README install pin matches the tag this gate prepares
-grep -Fq "@v$version" README.md \
-    || fail "README.md has no @v$version install pin"
+# --- README install pin matches the tag this gate prepares,
+# or the README honestly states no tag exists yet (pre-approval
+# state: claiming a copyable @v$version pin would be false).
+# A stale pin for a different version fails either way.
+stale_pin="$(grep -oE '@v[0-9]+\.[0-9]+\.[0-9]+' README.md | sort -u | grep -v "^@v$version\$" || true)"
+[ -z "$stale_pin" ] || fail "README.md pins other tag(s): $stale_pin"
+if ! grep -Fq "@v$version" README.md; then
+    grep -Fq "not tagged or published yet" README.md \
+        && grep -Fq "development version $version" README.md \
+        || fail "README.md has no @v$version install pin and no honest not-tagged statement"
+fi
 
 # --- SHA256SUMS: completeness first, then content
 list_files() {
     find . -type f \
         -not -path './.git/*' -not -path './.blood/*' \
         -not -path './examples/.blood/*' \
-        -not -name 'SHA256SUMS' -not -name 'SHA256SUMS.tmp' \
+        -not -name 'SHA256SUMS' -not -name 'SHA256SUMS.tmp' -not -name 'SHA256SUMS.tmp.*' \
         | sed 's|^\./||' | LC_ALL=C sort
 }
+# Filenames with whitespace/control or a leading dash make the
+# sums file ambiguous to parsers (and a symlink file would be
+# silently uncovered by find -type f): fail closed.
+if find . -type l -not -path './.git/*' -not -path './.blood/*' \
+        -not -path './examples/.blood/*' | grep -q .; then
+    fail "symlink in package tree (SHA256SUMS cannot cover it)"
+fi
+bad_name="$(list_files | grep -E '[[:space:]]|^-' || true)"
+[ -z "$bad_name" ] || fail "filename with whitespace or leading dash: $bad_name"
 if [ "$write_checksums" = 1 ]; then
-    list_files | while IFS= read -r f; do sha256sum "$f"; done > SHA256SUMS.tmp
-    mv SHA256SUMS.tmp SHA256SUMS
+    [ ! -L SHA256SUMS ] || fail "SHA256SUMS is a symlink"
+    sums_tmp="$(mktemp ./SHA256SUMS.tmp.XXXXXX)"
+    trap 'rm -f "$sums_tmp"' EXIT
+    list_files | while IFS= read -r f; do sha256sum -- "$f"; done > "$sums_tmp"
+    mv "$sums_tmp" SHA256SUMS
+    trap - EXIT
     echo "release-gate: wrote SHA256SUMS ($(wc -l < SHA256SUMS) files)"
 fi
+[ ! -L SHA256SUMS ] || fail "SHA256SUMS is a symlink"
 [ -f SHA256SUMS ] || fail "SHA256SUMS missing (run: scripts/release-gate.sh --write-checksums)"
 listed="$(awk '{ name=$2; sub(/^\*/, "", name); print name }' SHA256SUMS | LC_ALL=C sort)"
+dup_listed="$(printf '%s\n' "$listed" | uniq -d)"
+[ -z "$dup_listed" ] || fail "SHA256SUMS has duplicate entries: $dup_listed"
 actual="$(list_files)"
 if [ "$listed" != "$actual" ]; then
     echo "release-gate: SHA256SUMS file list != actual file list" >&2

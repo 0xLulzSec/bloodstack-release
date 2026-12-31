@@ -55,6 +55,31 @@ The format follows Keep a Changelog, and versions follow semantic versioning.
   material exactly once (regression test added; no duplication
   reproduced).
 
+- Differential r3 hardening, fail-closed (breaking for inputs
+  that previously slipped through): provenance URIs refuse any
+  fragment, raw or percent-encoded (`#token`, `#/cb?token=...`,
+  `%23token=...`), on materials and source as well as builder
+  ids, while the bare `git` user of `git+ssh://git@host/...`
+  is legal again (username, not credential; the rest of the
+  URI is still scanned); SBOM purl percent-encoding must be
+  canonical (no `%61lpha` duplicate identity, no `%25`
+  double-encoding such as `%252f`/`%252e%252e`); changelog
+  insertion refuses unicode heading spoofs (NBSP/ZWSP/BOM/
+  fullwidth/tab/multi-space `## [x.y.z]`, setext release
+  headings) and entry text carrying unicode line separators,
+  and `changelog_versions` reports skeleton headings;
+  checksum duplicates are normalization-insensitive (NFC vs
+  NFD spellings collide) and artifact names refuse tar/zip
+  member hazards (colon drive/ADS, trailing dot, Windows
+  reserved device names, >255-byte components).
+  `scripts/release-gate.sh` takes one strict semver tag only
+  (duplicate tag/flag and newline/ESC-bearing arguments are
+  usage errors with sanitized echo), validates the package
+  version format, uses `mktemp` instead of predictable temp
+  paths, and refuses symlinks, whitespace/leading-dash
+  filenames, duplicate `SHA256SUMS` entries, and a symlinked
+  `SHA256SUMS`.
+
 ### Added
 
 - Library shape for registry listing (bloodbank): the root manifest has

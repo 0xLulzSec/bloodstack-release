@@ -1219,7 +1219,7 @@ test "negative r3: changelog unicode heading spoof" {
     let bom = r2_utf8([239, 187, 191])
     let fw = r2_utf8([239, 188, 131])
     let ls = r2_utf8([226, 128, 168])
-    let entries = [ChangeEntry.new("Added", "new thing")]
+    let entries: Vec<ChangeEntry> = [ChangeEntry.new("Added", "new thing")]
     let doc = "# Changelog\n\n## [Unreleased]\n\n## [1.2.0] - 2026-12-01\n\n### Added\n\n- first\n"
     assert changelog_insert(doc, "1.3.0", "2026-12-31", entries) is .Ok(_)
     for spoof in ["## ${zw}[1.3.0] - 2026-12-31",
@@ -1232,7 +1232,7 @@ test "negative r3: changelog unicode heading spoof" {
     }
     assert changelog_insert("${doc}\n[9.9.9] - 2026-12-31\n===\n", "1.3.0", "2026-12-31", entries) is .Err(_)
     // Entry text cannot smuggle a heading past a line split.
-    let bad = [ChangeEntry.new("Added", "fine${ls}## [9.9.9] - 2026-12-31")]
+    let bad: Vec<ChangeEntry> = [ChangeEntry.new("Added", "fine${ls}## [9.9.9] - 2026-12-31")]
     assert changelog_section("1.3.0", "2026-12-31", bad) is .Err(_)
     // changelog_versions reports the spoofed release too.
     let versions = changelog_versions("${doc}\n##${nbsp}[9.9.9] - 2026-12-31\n")
