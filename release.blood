@@ -1,0 +1,949 @@
+namespace bloodstack_release
+
+// bloodstack-release: supply-chain provenance and release tooling in
+// pure Blood.
+//
+// The core is deterministic and performs no I/O: callers supply the
+// artifact bytes, component metadata, timestamps (UTC RFC 3339), and
+// signatures, and this package produces the release documents:
+//
+// - SHA-256 checksums manifests in GNU coreutils `sha256sum` format,
+//   with strict parsing and a verification report.
+// - Software bills of materials as CycloneDX 1.5 JSON and SPDX 2.3
+//   JSON, generated from one component list.
+// - SLSA v1 provenance statements (in-toto Statement v1) and DSSE
+//   envelopes. Signing itself is the caller's job: sign the PAE bytes
+//   from dsse_pae() with a real key, then hand the signature back.
+// - Semantic version parsing, comparison, and bumping, conventional
+//   commit analysis, and Keep a Changelog generation/insertion
+//   (see version.blood).
+//
+// Every generated document is sorted and byte-for-byte reproducible
+// for the same inputs, so a manifest, SBOM, or attestation payload
+// can itself be checksummed and compared across rebuilds. Inputs are
+// validated fail-closed: malformed digests, duplicate names,
+// unsafe artifact paths, and bad timestamps are errors, never
+// silently repaired. Unaudited; review before use.
+
+// ---------- shared primitives ----------
+
+pub fn bytes_of(s: str) -> Vec<u8> {
+    std.bytes.of_str(s)
+}
+
+priv fn vec_of_32(a: [u8; 32]) -> Vec<u8> {
+    let out = Vec.new<u8>()
+    for b in a { out.push(b) }
+    out
+}
+
+priv fn has_control(s: str) -> bool {
+    let i: u64 = 0
+    loop {
+        if i >= s.len() { break }
+        let b = s.byte(i)
+        if b < 32 || b == 127 { return true }
+        i = i + 1
+    }
+    false
+}
+
+// Bytewise lexicographic comparison: -1, 0, or 1.
+priv fn str_compare(a: str, b: str) -> i64 {
+    let n = if a.len() < b.len() { a.len() } else { b.len() }
+    let i: u64 = 0
+    loop {
+        if i >= n { break }
+        if a.byte(i) != b.byte(i) {
+            if a.byte(i) < b.byte(i) { return -1 }
+            return 1
+        }
+        i = i + 1
+    }
+    if a.len() < b.len() { return -1 }
+    if a.len() > b.len() { return 1 }
+    0
+}
+
+priv fn sort_strs(items: Vec<str>) -> Vec<str> {
+    let out = items.clone()
+    let i: u64 = 1
+    loop {
+        if i >= out.len() { break }
+        let j = i
+        loop {
+            if j == 0 { break }
+            if str_compare(out[j], out[j - 1]) >= 0 { break }
+            let tmp = out[j].clone()
+            out[j] = out[j - 1].clone()
+            out[j - 1] = tmp
+            j = j - 1
+        }
+        i = i + 1
+    }
+    out
+}
+
+priv fn hex_lower(n: u8) -> u8 {
+    if n < 10 { 48 + n } else { 87 + n }
+}
+
+priv fn hex_upper(n: u8) -> u8 {
+    if n < 10 { 48 + n } else { 55 + n }
+}
+
+priv fn hex_value(b: u8) -> i64 {
+    if b >= 48 && b <= 57 { (b - 48).to_i64() }
+    else if b >= 97 && b <= 102 { (b - 87).to_i64() }
+    else if b >= 65 && b <= 70 { (b - 55).to_i64() }
+    else { -1 }
+}
+
+priv fn hex_encode(bs: Vec<u8>) -> str {
+    let buf = std.bytes.Bytes.new()
+    for b in bs {
+        buf.push_byte(hex_lower(b >> 4))
+        buf.push_byte(hex_lower(b & 15))
+    }
+    buf.to_str() ?? ""
+}
+
+// JSON string escaping, without the surrounding quotes. Non-ASCII
+// UTF-8 bytes pass through unchanged.
+priv fn json_escape(s: str) -> str {
+    let buf = std.bytes.Bytes.new()
+    let i: u64 = 0
+    loop {
+        if i >= s.len() { break }
+        let b = s.byte(i)
+        if b == 34 { buf.push_str("\\\"") }
+        else if b == 92 { buf.push_str("\\\\") }
+        else if b == 8 { buf.push_str("\\b") }
+        else if b == 12 { buf.push_str("\\f") }
+        else if b == 10 { buf.push_str("\\n") }
+        else if b == 13 { buf.push_str("\\r") }
+        else if b == 9 { buf.push_str("\\t") }
+        else if b < 32 {
+            buf.push_str("\\u00")
+            buf.push_byte(hex_upper(b >> 4))
+            buf.push_byte(hex_upper(b & 15))
+        } else {
+            buf.push_byte(b)
+        }
+        i = i + 1
+    }
+    buf.to_str() ?? ""
+}
+
+priv fn json_str(s: str) -> str {
+    "\"${json_escape(s)}\""
+}
+
+priv fn is_digit(b: u8) -> bool {
+    b >= 48 && b <= 57
+}
+
+priv fn digits_value(s: str, start: u64, count: u64) -> i64 {
+    let v: i64 = 0
+    let i: u64 = 0
+    loop {
+        if i >= count { break }
+        let b = s.byte(start + i)
+        if !is_digit(b) { return -1 }
+        v = v * 10 + (b - 48).to_i64()
+        i = i + 1
+    }
+    v
+}
+
+priv fn is_leap_year(year: i64) -> bool {
+    (year % 4 == 0 && year % 100 != 0) || year % 400 == 0
+}
+
+priv fn valid_date(year: i64, month: i64, day: i64) -> bool {
+    if year < 1 || year > 9999 { return false }
+    if month < 1 || month > 12 { return false }
+    if day < 1 { return false }
+    let limit: i64 = 31
+    if month == 4 || month == 6 || month == 9 || month == 11 {
+        limit = 30
+    } else if month == 2 {
+        limit = if is_leap_year(year) { 29 } else { 28 }
+    }
+    day <= limit
+}
+
+// "YYYY-MM-DD" naming a real calendar date.
+priv fn date_error(date: str) -> str {
+    if date.len() != 10 || date.byte(4) != 45 || date.byte(7) != 45 {
+        return "date must be YYYY-MM-DD: ${date}"
+    }
+    let year = digits_value(date, 0, 4)
+    let month = digits_value(date, 5, 2)
+    let day = digits_value(date, 8, 2)
+    if year < 0 || month < 0 || day < 0 || !valid_date(year, month, day) {
+        return "date is not a real calendar date: ${date}"
+    }
+    ""
+}
+
+// UTC RFC 3339 only, exactly "YYYY-MM-DDTHH:MM:SSZ". One canonical
+// form keeps generated documents reproducible and makes lexical
+// order chronological order.
+priv fn timestamp_error(ts: str) -> str {
+    if ts.len() != 20 {
+        return "timestamp must be UTC RFC 3339 (YYYY-MM-DDTHH:MM:SSZ): ${ts}"
+    }
+    if ts.byte(10) != 84 || ts.byte(13) != 58 || ts.byte(16) != 58
+        || ts.byte(19) != 90 {
+        return "timestamp must be UTC RFC 3339 (YYYY-MM-DDTHH:MM:SSZ): ${ts}"
+    }
+    let e = date_error(ts[0..10].clone())
+    if !e.is_empty() { return e }
+    let hour = digits_value(ts, 11, 2)
+    let minute = digits_value(ts, 14, 2)
+    let second = digits_value(ts, 17, 2)
+    if hour < 0 || hour > 23 || minute < 0 || minute > 59
+        || second < 0 || second > 59 {
+        return "timestamp time is out of range: ${ts}"
+    }
+    ""
+}
+
+// A URI with a scheme and no spaces or controls. Accepts
+// scheme://... forms plus urn: and pkg: identifiers.
+priv fn uri_error(uri: str) -> str {
+    if uri.is_empty() || uri.len() > 2048 { return "uri is empty or too long" }
+    if uri.contains(" ") || has_control(uri) {
+        return "uri contains space or control"
+    }
+    if uri.starts_with("urn:") || uri.starts_with("pkg:") {
+        if uri.len() <= 4 { return "uri is malformed: ${uri}" }
+        return ""
+    }
+    let sep = (try uri.find("://")).ok()
+    if sep is .None { return "uri has no scheme: ${uri}" }
+    let at = sep ?? 0
+    if at == 0 || at + 3 >= uri.len() { return "uri is malformed: ${uri}" }
+    let i: u64 = 0
+    loop {
+        if i >= at { break }
+        let b = uri.byte(i)
+        let ok = (b >= 97 && b <= 122) || (b >= 65 && b <= 90)
+            || (i > 0 && (is_digit(b) || b == 43 || b == 45 || b == 46))
+        if !ok { return "uri scheme is malformed: ${uri}" }
+        i = i + 1
+    }
+    ""
+}
+
+// ---------- SHA-256 checksums manifest ----------
+
+pub fn sha256_hex(data: Vec<u8>) -> str {
+    hex_encode(vec_of_32(std.crypto.sha256(data)))
+}
+
+pub fn sha256_hex_str(s: str) -> str {
+    sha256_hex(bytes_of(s))
+}
+
+pub fn is_sha256_hex(s: str) -> bool {
+    if s.len() != 64 { return false }
+    let i: u64 = 0
+    loop {
+        if i >= s.len() { break }
+        let b = s.byte(i)
+        let ok = is_digit(b) || (b >= 97 && b <= 102)
+        if !ok { return false }
+        i = i + 1
+    }
+    true
+}
+
+// Artifact names are relative paths as they appear in the manifest:
+// no absolute paths, no "." or ".." components, no backslashes, no
+// leading "-" (option injection into sha256sum), no controls.
+priv fn artifact_name_error(name: str) -> str {
+    if name.is_empty() || name.len() > 512 {
+        return "artifact name is empty or too long"
+    }
+    if has_control(name) { return "artifact name contains control: ${name}" }
+    if name.contains("\\") { return "artifact name contains backslash: ${name}" }
+    if name.starts_with("/") || name.starts_with("-") || name.starts_with(" ")
+        || name.ends_with("/") || name.ends_with(" ") {
+        return "artifact name is not a clean relative path: ${name}"
+    }
+    for part in name.split("/") {
+        if part.is_empty() || part == "." || part == ".." {
+            return "artifact name is not a clean relative path: ${name}"
+        }
+    }
+    ""
+}
+
+pub struct Artifact {
+    pub name: str
+    pub data: Vec<u8>
+}
+
+pub fn Artifact.new(name: str, data: Vec<u8>) -> Artifact {
+    Artifact { name: name.clone(), data: data.clone() }
+}
+
+pub struct ChecksumEntry {
+    pub name: str
+    pub sha256: str
+    // Byte length of the artifact; 0 when unknown (parsed manifest).
+    pub size: u64
+}
+
+priv fn clone_entry(e: ChecksumEntry) -> ChecksumEntry {
+    ChecksumEntry { name: e.name.clone(), sha256: e.sha256.clone(), size: e.size }
+}
+
+priv fn sort_entries(entries: Vec<ChecksumEntry>) -> Vec<ChecksumEntry> {
+    let out = Vec.new<ChecksumEntry>()
+    for e in entries { out.push(clone_entry(e)) }
+    let i: u64 = 1
+    loop {
+        if i >= out.len() { break }
+        let j = i
+        loop {
+            if j == 0 { break }
+            if str_compare(out[j].name, out[j - 1].name) >= 0 { break }
+            let tmp = clone_entry(out[j])
+            out[j] = clone_entry(out[j - 1])
+            out[j - 1] = tmp
+            j = j - 1
+        }
+        i = i + 1
+    }
+    out
+}
+
+priv fn entries_error(entries: Vec<ChecksumEntry>) -> str {
+    if entries.is_empty() { return "at least one artifact is required" }
+    if entries.len() > 10000 { return "too many artifacts" }
+    let i: u64 = 0
+    loop {
+        if i >= entries.len() { break }
+        let e = artifact_name_error(entries[i].name)
+        if !e.is_empty() { return e }
+        if !is_sha256_hex(entries[i].sha256) {
+            return "sha256 digest is malformed for ${entries[i].name}"
+        }
+        let j = i + 1
+        loop {
+            if j >= entries.len() { break }
+            if entries[j].name == entries[i].name {
+                return "duplicate artifact name: ${entries[i].name}"
+            }
+            j = j + 1
+        }
+        i = i + 1
+    }
+    ""
+}
+
+pub fn checksum_entry(artifact: Artifact) -> Result<ChecksumEntry, str> {
+    let e = artifact_name_error(artifact.name)
+    if !e.is_empty() { return .Err(e) }
+    .Ok(ChecksumEntry {
+        name: artifact.name.clone(),
+        sha256: sha256_hex(artifact.data),
+        size: artifact.data.len(),
+    })
+}
+
+// Sorted by name; duplicate names are an error.
+pub fn checksum_entries(artifacts: Vec<Artifact>) -> Result<Vec<ChecksumEntry>, str> {
+    let out = Vec.new<ChecksumEntry>()
+    for a in artifacts {
+        let r = checksum_entry(a)
+        match r {
+            .Ok(v) => out.push(v),
+            .Err(m) => return .Err(m),
+        }
+    }
+    let e = entries_error(out)
+    if !e.is_empty() { return .Err(e) }
+    .Ok(sort_entries(out))
+}
+
+// GNU coreutils format, one "<sha256>  <name>" line per artifact,
+// sorted by name, trailing newline: exactly what `sha256sum -c`
+// verifies.
+pub fn checksums_manifest_of_entries(entries: Vec<ChecksumEntry>) -> Result<str, str> {
+    let e = entries_error(entries)
+    if !e.is_empty() { return .Err(e) }
+    let sorted = sort_entries(entries)
+    let out = ""
+    for entry in sorted {
+        out.push("${entry.sha256}  ${entry.name}\n")
+    }
+    .Ok(out)
+}
+
+pub fn checksums_manifest(artifacts: Vec<Artifact>) -> Result<str, str> {
+    let r = checksum_entries(artifacts)
+    match r {
+        .Ok(entries) => checksums_manifest_of_entries(entries),
+        .Err(m) => .Err(m),
+    }
+}
+
+// Strict inverse of checksums_manifest: each line is a lowercase
+// 64-hex digest, two separator characters ("  " text mode or
+// " *" binary mode, as sha256sum writes), then the artifact name.
+// Blank lines and "#" comment lines are skipped; CRLF is accepted.
+// Uppercase digests, duplicates, and unsafe names are refused.
+// The result is sorted by name, with size 0 (unknown).
+pub fn parse_checksums_manifest(text: str) -> Result<Vec<ChecksumEntry>, str> {
+    if text.len() > 4194304 { return .Err("checksums manifest is too large") }
+    let out = Vec.new<ChecksumEntry>()
+    for raw in text.lines() {
+        let line = if raw.ends_with("\r") {
+            raw[0..raw.len() - 1].clone()
+        } else {
+            raw.clone()
+        }
+        if line.trim().is_empty() { continue }
+        if line.starts_with("#") { continue }
+        if line.len() < 67 {
+            return .Err("checksums manifest line is too short: ${line}")
+        }
+        let digest = line[0..64].clone()
+        if !is_sha256_hex(digest) {
+            return .Err("checksums manifest digest is malformed: ${line}")
+        }
+        let sep_ok = line.byte(64) == 32
+            && (line.byte(65) == 32 || line.byte(65) == 42)
+        if !sep_ok {
+            return .Err("checksums manifest separator is malformed: ${line}")
+        }
+        let name = line[66..line.len()].clone()
+        let e = artifact_name_error(name)
+        if !e.is_empty() { return .Err(e) }
+        out.push(ChecksumEntry { name: name, sha256: digest, size: 0 })
+    }
+    let e = entries_error(out)
+    if !e.is_empty() { return .Err(e) }
+    .Ok(sort_entries(out))
+}
+
+pub struct VerifyReport {
+    pub ok: bool
+    pub matched: Vec<str>
+    pub mismatched: Vec<str>
+    pub missing: Vec<str>
+    pub extra: Vec<str>
+}
+
+// Compare a manifest against the artifacts actually present.
+// ok is true only when every listed artifact matches and nothing
+// extra was supplied.
+pub fn verify_checksums(manifest_text: str, artifacts: Vec<Artifact>) -> Result<VerifyReport, str> {
+    let expected_r = parse_checksums_manifest(manifest_text)
+    let expected = match expected_r {
+        .Ok(v) => v,
+        .Err(m) => return .Err(m),
+    }
+    let actual = Vec.new<ChecksumEntry>()
+    for a in artifacts {
+        let r = checksum_entry(a)
+        match r {
+            .Ok(v) => actual.push(v),
+            .Err(m) => return .Err(m),
+        }
+    }
+    if actual.len() > 10000 { return .Err("too many artifacts") }
+    let i: u64 = 0
+    loop {
+        if i >= actual.len() { break }
+        let j = i + 1
+        loop {
+            if j >= actual.len() { break }
+            if actual[j].name == actual[i].name {
+                return .Err("duplicate artifact name: ${actual[i].name}")
+            }
+            j = j + 1
+        }
+        i = i + 1
+    }
+    let matched = Vec.new<str>()
+    let mismatched = Vec.new<str>()
+    let missing = Vec.new<str>()
+    let extra = Vec.new<str>()
+    for want in expected {
+        let found = ""
+        for got in actual {
+            if got.name == want.name { found = got.sha256.clone() }
+        }
+        if found.is_empty() {
+            missing.push(want.name.clone())
+        } else if found == want.sha256 {
+            matched.push(want.name.clone())
+        } else {
+            mismatched.push(want.name.clone())
+        }
+    }
+    for got in actual {
+        let listed = false
+        for want in expected {
+            if want.name == got.name { listed = true }
+        }
+        if !listed { extra.push(got.name.clone()) }
+    }
+    let ok = mismatched.is_empty() && missing.is_empty() && extra.is_empty()
+    .Ok(VerifyReport {
+        ok: ok,
+        matched: sort_strs(matched),
+        mismatched: sort_strs(mismatched),
+        missing: sort_strs(missing),
+        extra: sort_strs(extra),
+    })
+}
+
+// Digest of the manifest document itself, for pinning in a release
+// note or attestation subject list.
+pub fn manifest_sha256(manifest_text: str) -> str {
+    sha256_hex_str(manifest_text)
+}
+
+// ---------- SBOM (CycloneDX 1.5 / SPDX 2.3) ----------
+
+pub struct Component {
+    pub name: str
+    pub version: str
+    // CycloneDX component type; "" means "library".
+    pub kind: str
+    // Package URL, e.g. "pkg:generic/foo@1.2.3"; may be "".
+    pub purl: str
+    // SPDX license id or expression, e.g. "MIT" or
+    // "Apache-2.0 OR MIT"; may be "".
+    pub license: str
+    pub supplier: str
+    // Lowercase SHA-256 hex of the component artifact; may be "".
+    pub sha256: str
+}
+
+pub fn Component.new(name: str, version: str) -> Component {
+    Component {
+        name: name.clone(),
+        version: version.clone(),
+        kind: "library",
+        purl: "",
+        license: "",
+        supplier: "",
+        sha256: "",
+    }
+}
+
+pub struct Sbom {
+    pub name: str
+    pub version: str
+    // UTC RFC 3339 creation time, supplied by the caller so the
+    // document is reproducible.
+    pub timestamp: str
+    // "" or "urn:uuid:<uuid>" (CycloneDX serialNumber).
+    pub serial_number: str
+    // SPDX document namespace; "" derives one from name+version.
+    pub document_namespace: str
+    pub components: Vec<Component>
+}
+
+pub fn Sbom.new(name: str, version: str, timestamp: str) -> Sbom {
+    Sbom {
+        name: name.clone(),
+        version: version.clone(),
+        timestamp: timestamp.clone(),
+        serial_number: "",
+        document_namespace: "",
+        components: Vec.new<Component>(),
+    }
+}
+
+priv fn clone_component(c: Component) -> Component {
+    Component {
+        name: c.name.clone(),
+        version: c.version.clone(),
+        kind: c.kind.clone(),
+        purl: c.purl.clone(),
+        license: c.license.clone(),
+        supplier: c.supplier.clone(),
+        sha256: c.sha256.clone(),
+    }
+}
+
+priv fn component_kind(c: Component) -> str {
+    if c.kind.is_empty() { "library" } else { c.kind.clone() }
+}
+
+priv fn kind_error(kind: str) -> str {
+    let known = [
+        "application", "framework", "library", "container", "platform",
+        "operating-system", "device", "device-driver", "firmware",
+        "file", "archive", "machine-learning-model", "data",
+        "cryptographic-asset",
+    ]
+    for k in known {
+        if k == kind { return "" }
+    }
+    "component kind is not a CycloneDX type: ${kind}"
+}
+
+priv fn purl_error(purl: str) -> str {
+    if purl.is_empty() { return "" }
+    if !purl.starts_with("pkg:") {
+        return "purl must start with pkg:: ${purl}"
+    }
+    if purl.contains(" ") || has_control(purl) {
+        return "purl contains space or control: ${purl}"
+    }
+    let rest = purl[4..purl.len()].clone()
+    let slash = (try rest.find("/")).ok()
+    if slash is .None { return "purl has no namespace/name: ${purl}" }
+    let at = slash ?? 0
+    if at == 0 || at + 1 >= rest.len() {
+        return "purl is malformed: ${purl}"
+    }
+    let i: u64 = 0
+    loop {
+        if i >= at { break }
+        let b = rest.byte(i)
+        let ok = (b >= 97 && b <= 122) || is_digit(b)
+            || b == 46 || b == 43 || b == 45
+        if !ok { return "purl type is malformed: ${purl}" }
+        i = i + 1
+    }
+    ""
+}
+
+priv fn license_error(license: str) -> str {
+    if license.is_empty() { return "" }
+    if license.len() > 256 || license.starts_with(" ") || license.ends_with(" ")
+        || license.contains("  ") {
+        return "license expression is malformed: ${license}"
+    }
+    let depth: i64 = 0
+    let i: u64 = 0
+    loop {
+        if i >= license.len() { break }
+        let b = license.byte(i)
+        let ok = (b >= 65 && b <= 90) || (b >= 97 && b <= 122)
+            || is_digit(b) || b == 32 || b == 45 || b == 46 || b == 43
+            || b == 40 || b == 41 || b == 58
+        if !ok { return "license expression is malformed: ${license}" }
+        if b == 40 { depth = depth + 1 }
+        if b == 41 {
+            depth = depth - 1
+            if depth < 0 { return "license expression is malformed: ${license}" }
+        }
+        i = i + 1
+    }
+    if depth != 0 { return "license expression is malformed: ${license}" }
+    ""
+}
+
+priv fn component_ref(c: Component) -> str {
+    if !c.purl.is_empty() { return c.purl.clone() }
+    if c.version.is_empty() { return c.name.clone() }
+    "${c.name}@${c.version}"
+}
+
+priv fn component_error(c: Component) -> str {
+    if c.name.is_empty() || c.name.len() > 256 || has_control(c.name) {
+        return "component name is malformed"
+    }
+    if c.version.len() > 128 || c.version.contains(" ")
+        || has_control(c.version) {
+        return "component version is malformed: ${c.name}"
+    }
+    let e = kind_error(component_kind(c))
+    if !e.is_empty() { return e }
+    e = purl_error(c.purl)
+    if !e.is_empty() { return e }
+    e = license_error(c.license)
+    if !e.is_empty() { return e }
+    if c.supplier.len() > 256 || has_control(c.supplier) {
+        return "component supplier is malformed: ${c.name}"
+    }
+    if !c.sha256.is_empty() && !is_sha256_hex(c.sha256) {
+        return "component sha256 is malformed: ${c.name}"
+    }
+    ""
+}
+
+priv fn uuid_error(serial: str) -> str {
+    if serial.is_empty() { return "" }
+    if !serial.starts_with("urn:uuid:") {
+        return "serial_number must be urn:uuid:<uuid>: ${serial}"
+    }
+    let uuid = serial[9..serial.len()].clone()
+    if uuid.len() != 36 { return "serial_number uuid is malformed: ${serial}" }
+    let i: u64 = 0
+    loop {
+        if i >= uuid.len() { break }
+        let b = uuid.byte(i)
+        if i == 8 || i == 13 || i == 18 || i == 23 {
+            if b != 45 { return "serial_number uuid is malformed: ${serial}" }
+        } else if hex_value(b) < 0 {
+            return "serial_number uuid is malformed: ${serial}"
+        }
+        i = i + 1
+    }
+    ""
+}
+
+priv fn sbom_error(sbom: Sbom) -> str {
+    if sbom.name.is_empty() || sbom.name.len() > 256 || has_control(sbom.name) {
+        return "sbom name is malformed"
+    }
+    if sbom.version.is_empty() || sbom.version.len() > 128
+        || sbom.version.contains(" ") || has_control(sbom.version) {
+        return "sbom version is malformed"
+    }
+    let e = timestamp_error(sbom.timestamp)
+    if !e.is_empty() { return e }
+    e = uuid_error(sbom.serial_number)
+    if !e.is_empty() { return e }
+    if !sbom.document_namespace.is_empty() {
+        e = uri_error(sbom.document_namespace)
+        if !e.is_empty() { return "document_namespace: ${e}" }
+        if sbom.document_namespace.contains("#") {
+            return "document_namespace must not contain a fragment"
+        }
+    }
+    if sbom.components.len() > 10000 { return "too many components" }
+    let i: u64 = 0
+    loop {
+        if i >= sbom.components.len() { break }
+        e = component_error(sbom.components[i])
+        if !e.is_empty() { return e }
+        let j = i + 1
+        loop {
+            if j >= sbom.components.len() { break }
+            if component_ref(sbom.components[j])
+                == component_ref(sbom.components[i]) {
+                return "duplicate component: ${component_ref(sbom.components[i])}"
+            }
+            j = j + 1
+        }
+        i = i + 1
+    }
+    ""
+}
+
+pub fn validate_sbom(sbom: Sbom) -> Result<(), str> {
+    let e = sbom_error(sbom)
+    if e.is_empty() { .Ok(()) } else { .Err(e) }
+}
+
+priv fn component_compare(a: Component, b: Component) -> i64 {
+    let c = str_compare(a.name, b.name)
+    if c != 0 { return c }
+    c = str_compare(a.version, b.version)
+    if c != 0 { return c }
+    str_compare(a.purl, b.purl)
+}
+
+priv fn sort_components(components: Vec<Component>) -> Vec<Component> {
+    let out = Vec.new<Component>()
+    for c in components { out.push(clone_component(c)) }
+    let i: u64 = 1
+    loop {
+        if i >= out.len() { break }
+        let j = i
+        loop {
+            if j == 0 { break }
+            if component_compare(out[j], out[j - 1]) >= 0 { break }
+            let tmp = clone_component(out[j])
+            out[j] = clone_component(out[j - 1])
+            out[j - 1] = tmp
+            j = j - 1
+        }
+        i = i + 1
+    }
+    out
+}
+
+// CycloneDX 1.5 JSON, pretty-printed with two-space indent,
+// components sorted by name/version/purl. The root component is the
+// release itself (type "application"); every component carries a
+// bom-ref (its purl, else name@version), and a dependsOn edge from
+// the root to each component is emitted under "dependencies".
+pub fn sbom_cyclonedx_json(sbom: Sbom) -> Result<str, str> {
+    let e = sbom_error(sbom)
+    if !e.is_empty() { return .Err(e) }
+    let components = sort_components(sbom.components)
+    let out = ""
+    out.push("{\n")
+    out.push("  \"bomFormat\": \"CycloneDX\",\n")
+    out.push("  \"specVersion\": \"1.5\",\n")
+    if !sbom.serial_number.is_empty() {
+        out.push("  \"serialNumber\": ${json_str(sbom.serial_number)},\n")
+    }
+    out.push("  \"version\": 1,\n")
+    out.push("  \"metadata\": {\n")
+    out.push("    \"timestamp\": ${json_str(sbom.timestamp)},\n")
+    out.push("    \"tools\": [{\"vendor\": \"bloodstack\", \"name\": \"bloodstack-release\", \"version\": \"0.1.0\"}],\n")
+    out.push("    \"component\": {\n")
+    out.push("      \"type\": \"application\",\n")
+    out.push("      \"bom-ref\": ${json_str(component_ref(Component.new(sbom.name, sbom.version)))},\n")
+    out.push("      \"name\": ${json_str(sbom.name)},\n")
+    out.push("      \"version\": ${json_str(sbom.version)}\n")
+    out.push("    }\n")
+    out.push("  },\n")
+    out.push("  \"components\": [")
+    if components.is_empty() {
+        out.push("],\n")
+    } else {
+        out.push("\n")
+        let i: u64 = 0
+        loop {
+            if i >= components.len() { break }
+            let c = components[i]
+            out.push("    {\n")
+            out.push("      \"type\": ${json_str(component_kind(c))},\n")
+            out.push("      \"bom-ref\": ${json_str(component_ref(c))},\n")
+            if !c.supplier.is_empty() {
+                out.push("      \"supplier\": {\"name\": ${json_str(c.supplier)}},\n")
+            }
+            out.push("      \"name\": ${json_str(c.name)}")
+            if !c.version.is_empty() {
+                out.push(",\n      \"version\": ${json_str(c.version)}")
+            }
+            if !c.sha256.is_empty() {
+                out.push(",\n      \"hashes\": [{\"alg\": \"SHA-256\", \"content\": ${json_str(c.sha256)}}]")
+            }
+            if !c.license.is_empty() {
+                out.push(",\n      \"licenses\": [{\"expression\": ${json_str(c.license)}}]")
+            }
+            if !c.purl.is_empty() {
+                out.push(",\n      \"purl\": ${json_str(c.purl)}")
+            }
+            out.push("\n    }")
+            if i + 1 < components.len() { out.push(",") }
+            out.push("\n")
+            i = i + 1
+        }
+        out.push("  ],\n")
+    }
+    out.push("  \"dependencies\": [\n")
+    out.push("    {\n")
+    out.push("      \"ref\": ${json_str(component_ref(Component.new(sbom.name, sbom.version)))},\n")
+    out.push("      \"dependsOn\": [")
+    let i: u64 = 0
+    loop {
+        if i >= components.len() { break }
+        if i > 0 { out.push(", ") }
+        out.push(json_str(component_ref(components[i])))
+        i = i + 1
+    }
+    out.push("]\n")
+    out.push("    }\n")
+    out.push("  ]\n")
+    out.push("}\n")
+    .Ok(out)
+}
+
+priv fn spdx_id_part(name: str) -> str {
+    let buf = std.bytes.Bytes.new()
+    let i: u64 = 0
+    loop {
+        if i >= name.len() { break }
+        let b = name.byte(i)
+        let ok = (b >= 65 && b <= 90) || (b >= 97 && b <= 122)
+            || is_digit(b) || b == 46 || b == 45 || b == 43
+        if ok { buf.push_byte(b) } else { buf.push_byte(45) }
+        i = i + 1
+    }
+    let s = buf.to_str() ?? ""
+    if s.is_empty() { "package" } else { s }
+}
+
+priv fn spdx_namespace(sbom: Sbom) -> str {
+    if !sbom.document_namespace.is_empty() {
+        return sbom.document_namespace.clone()
+    }
+    "https://spdx.org/spdxdocs/${spdx_id_part(sbom.name)}-${spdx_id_part(sbom.version)}"
+}
+
+// SPDX 2.3 JSON. Each component becomes a package with
+// filesAnalyzed false, a purl externalRef when present, a SHA256
+// checksum when present, and licenseConcluded from the SPDX
+// expression ("NOASSERTION" when unknown). Relationships state that
+// the document DESCRIBES the root package, which DEPENDS_ON each
+// component package.
+pub fn sbom_spdx_json(sbom: Sbom) -> Result<str, str> {
+    let e = sbom_error(sbom)
+    if !e.is_empty() { return .Err(e) }
+    let components = sort_components(sbom.components)
+    let root_id = "SPDXRef-Package-${spdx_id_part(sbom.name)}-root"
+    let out = ""
+    out.push("{\n")
+    out.push("  \"spdxVersion\": \"SPDX-2.3\",\n")
+    out.push("  \"dataLicense\": \"CC0-1.0\",\n")
+    out.push("  \"SPDXID\": \"SPDXRef-DOCUMENT\",\n")
+    out.push("  \"name\": ${json_str("${sbom.name}-${sbom.version}")},\n")
+    out.push("  \"documentNamespace\": ${json_str(spdx_namespace(sbom))},\n")
+    out.push("  \"creationInfo\": {\n")
+    out.push("    \"created\": ${json_str(sbom.timestamp)},\n")
+    out.push("    \"creators\": [\"Tool: bloodstack-release-0.1.0\"]\n")
+    out.push("  },\n")
+    out.push("  \"packages\": [\n")
+    out.push("    {\n")
+    out.push("      \"name\": ${json_str(sbom.name)},\n")
+    out.push("      \"SPDXID\": ${json_str(root_id)},\n")
+    out.push("      \"versionInfo\": ${json_str(sbom.version)},\n")
+    out.push("      \"downloadLocation\": \"NOASSERTION\",\n")
+    out.push("      \"filesAnalyzed\": false,\n")
+    out.push("      \"licenseConcluded\": \"NOASSERTION\",\n")
+    out.push("      \"copyrightText\": \"NOASSERTION\"\n")
+    out.push("    }")
+    let i: u64 = 0
+    loop {
+        if i >= components.len() { break }
+        let c = components[i]
+        out.push(",\n    {\n")
+        out.push("      \"name\": ${json_str(c.name)},\n")
+        out.push("      \"SPDXID\": ${json_str("SPDXRef-Package-${spdx_id_part(c.name)}-${i}")},\n")
+        if !c.version.is_empty() {
+            out.push("      \"versionInfo\": ${json_str(c.version)},\n")
+        }
+        if !c.supplier.is_empty() {
+            let supplier = if c.supplier.starts_with("Organization:")
+                || c.supplier.starts_with("Person:") {
+                c.supplier.clone()
+            } else {
+                "Organization: ${c.supplier}"
+            }
+            out.push("      \"supplier\": ${json_str(supplier)},\n")
+        }
+        out.push("      \"downloadLocation\": \"NOASSERTION\",\n")
+        out.push("      \"filesAnalyzed\": false,\n")
+        if !c.sha256.is_empty() {
+            out.push("      \"checksums\": [{\"algorithm\": \"SHA256\", \"checksumValue\": ${json_str(c.sha256)}}],\n")
+        }
+        let license = if c.license.is_empty() { "NOASSERTION" } else { c.license.clone() }
+        out.push("      \"licenseConcluded\": ${json_str(license)},\n")
+        out.push("      \"copyrightText\": \"NOASSERTION\"")
+        if !c.purl.is_empty() {
+            out.push(",\n      \"externalRefs\": [{\"referenceCategory\": \"PACKAGE-MANAGER\", \"referenceType\": \"purl\", \"referenceLocator\": ${json_str(c.purl)}}]")
+        }
+        out.push("\n    }")
+        i = i + 1
+    }
+    out.push("\n  ],\n")
+    out.push("  \"relationships\": [\n")
+    out.push("    {\"spdxElementId\": \"SPDXRef-DOCUMENT\", \"relationshipType\": \"DESCRIBES\", \"relatedSpdxElement\": ${json_str(root_id)}}")
+    let j: u64 = 0
+    loop {
+        if j >= components.len() { break }
+        out.push(",\n    {\"spdxElementId\": ${json_str(root_id)}, \"relationshipType\": \"DEPENDS_ON\", \"relatedSpdxElement\": ${json_str("SPDXRef-Package-${spdx_id_part(components[j].name)}-${j}")}}")
+        j = j + 1
+    }
+    out.push("\n  ]\n")
+    out.push("}\n")
+    .Ok(out)
+}

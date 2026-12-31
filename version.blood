@@ -1,0 +1,684 @@
+namespace bloodstack_release
+
+// Semantic versioning, conventional commits, and Keep a Changelog
+// tooling. Version parsing follows SemVer 2.0.0 strictly (one
+// concession: an optional leading "v" is accepted and dropped).
+// Bumping follows the usual release-tool semantics, including
+// releasing a prerelease in place when the requested bump names the
+// core version already being previewed.
+
+// ---------- SemVer ----------
+
+pub struct SemVer {
+    pub major: u64
+    pub minor: u64
+    pub patch: u64
+    pub prerelease: str
+    pub build_metadata: str
+}
+
+priv fn ident_error(ident: str, numeric_strict: bool) -> str {
+    if ident.is_empty() { return "empty identifier" }
+    let all_digits = true
+    let i: u64 = 0
+    loop {
+        if i >= ident.len() { break }
+        let b = ident.byte(i)
+        let ok = (b >= 65 && b <= 90) || (b >= 97 && b <= 122)
+            || is_digit(b) || b == 45
+        if !ok { return "identifier has invalid character: ${ident}" }
+        if !is_digit(b) { all_digits = false }
+        i = i + 1
+    }
+    if numeric_strict && all_digits && ident.len() > 1
+        && ident.byte(0) == 48 {
+        return "numeric identifier has a leading zero: ${ident}"
+    }
+    ""
+}
+
+priv fn dotted_idents_error(value: str, numeric_strict: bool) -> str {
+    if value.is_empty() { return "identifier list is empty" }
+    for part in value.split(".") {
+        let e = ident_error(part, numeric_strict)
+        if !e.is_empty() { return e }
+    }
+    ""
+}
+
+priv fn core_number_error(part: str) -> str {
+    if part.is_empty() || part.len() > 18 {
+        return "version core number is malformed: ${part}"
+    }
+    let i: u64 = 0
+    loop {
+        if i >= part.len() { break }
+        if !is_digit(part.byte(i)) {
+            return "version core number is malformed: ${part}"
+        }
+        i = i + 1
+    }
+    if part.len() > 1 && part.byte(0) == 48 {
+        return "version core number has a leading zero: ${part}"
+    }
+    ""
+}
+
+pub fn parse_semver(text: str) -> Result<SemVer, str> {
+    let s = if text.starts_with("v") {
+        text[1..text.len()].clone()
+    } else {
+        text.clone()
+    }
+    if s.is_empty() || s.len() > 256 || s.contains(" ") || has_control(s) {
+        return .Err("version is malformed: ${text}")
+    }
+    let rest = s.clone()
+    let build_metadata = ""
+    let plus = (try rest.find("+")).ok()
+    if plus is .Some(at) {
+        build_metadata = rest[at + 1..rest.len()].clone()
+        rest = rest[0..at].clone()
+        let e = dotted_idents_error(build_metadata, false)
+        if !e.is_empty() { return .Err("build metadata: ${e}") }
+    }
+    let prerelease = ""
+    let dash = (try rest.find("-")).ok()
+    if dash is .Some(at) {
+        prerelease = rest[at + 1..rest.len()].clone()
+        rest = rest[0..at].clone()
+        let e = dotted_idents_error(prerelease, true)
+        if !e.is_empty() { return .Err("prerelease: ${e}") }
+    }
+    let parts = rest.split(".")
+    if parts.len() != 3 {
+        return .Err("version core must be major.minor.patch: ${text}")
+    }
+    for part in parts {
+        let e = core_number_error(part)
+        if !e.is_empty() { return .Err(e) }
+    }
+    .Ok(SemVer {
+        major: std.num.parse_u64(parts[0]) ?? 0,
+        minor: std.num.parse_u64(parts[1]) ?? 0,
+        patch: std.num.parse_u64(parts[2]) ?? 0,
+        prerelease: prerelease,
+        build_metadata: build_metadata,
+    })
+}
+
+pub fn format_semver(v: SemVer) -> str {
+    let out = "${v.major}.${v.minor}.${v.patch}"
+    if !v.prerelease.is_empty() { out.push("-${v.prerelease}") }
+    if !v.build_metadata.is_empty() { out.push("+${v.build_metadata}") }
+    out
+}
+
+pub fn is_valid_semver(text: str) -> bool {
+    parse_semver(text) is .Ok(_)
+}
+
+pub fn semver_is_prerelease(text: str) -> Result<bool, str> {
+    match parse_semver(text) {
+        .Ok(v) => .Ok(!v.prerelease.is_empty()),
+        .Err(m) => .Err(m),
+    }
+}
+
+priv fn is_numeric_ident(ident: str) -> bool {
+    if ident.is_empty() { return false }
+    let i: u64 = 0
+    loop {
+        if i >= ident.len() { break }
+        if !is_digit(ident.byte(i)) { return false }
+        i = i + 1
+    }
+    true
+}
+
+priv fn compare_prerelease(a: str, b: str) -> i64 {
+    if a.is_empty() && b.is_empty() { return 0 }
+    if a.is_empty() { return 1 }
+    if b.is_empty() { return -1 }
+    let left = a.split(".")
+    let right = b.split(".")
+    let n = if left.len() < right.len() { left.len() } else { right.len() }
+    let i: u64 = 0
+    loop {
+        if i >= n { break }
+        if left[i] != right[i] {
+            let ln = is_numeric_ident(left[i])
+            let rn = is_numeric_ident(right[i])
+            if ln && rn {
+                let lv = std.num.parse_u64(left[i]) ?? 0
+                let rv = std.num.parse_u64(right[i]) ?? 0
+                if lv < rv { return -1 }
+                return 1
+            }
+            if ln { return -1 }
+            if rn { return 1 }
+            return str_compare(left[i], right[i])
+        }
+        i = i + 1
+    }
+    if left.len() < right.len() { return -1 }
+    if left.len() > right.len() { return 1 }
+    0
+}
+
+// SemVer precedence: build metadata is ignored. Returns -1, 0, 1.
+pub fn compare_semver_values(a: SemVer, b: SemVer) -> i64 {
+    if a.major != b.major {
+        if a.major < b.major { return -1 }
+        return 1
+    }
+    if a.minor != b.minor {
+        if a.minor < b.minor { return -1 }
+        return 1
+    }
+    if a.patch != b.patch {
+        if a.patch < b.patch { return -1 }
+        return 1
+    }
+    compare_prerelease(a.prerelease, b.prerelease)
+}
+
+pub fn compare_semver(a: str, b: str) -> Result<i64, str> {
+    let left = match parse_semver(a) {
+        .Ok(v) => v,
+        .Err(m) => return .Err(m),
+    }
+    let right = match parse_semver(b) {
+        .Ok(v) => v,
+        .Err(m) => return .Err(m),
+    }
+    .Ok(compare_semver_values(left, right))
+}
+
+priv fn bump_prerelease_value(prerelease: str, label: str) -> str {
+    if !label.is_empty() {
+        if prerelease == label { return "${label}.1" }
+        if prerelease.starts_with("${label}.") {
+            let tail = prerelease[label.len() + 1..prerelease.len()].clone()
+            if is_numeric_ident(tail) && !tail.contains(".") {
+                let n = std.num.parse_u64(tail) ?? 0
+                return "${label}.${n + 1}"
+            }
+        }
+        return "${label}.1"
+    }
+    let parts = prerelease.split(".")
+    let last = parts[parts.len() - 1]
+    if is_numeric_ident(last) {
+        let n = std.num.parse_u64(last) ?? 0
+        let out = ""
+        let i: u64 = 0
+        loop {
+            if i >= parts.len() - 1 { break }
+            if i > 0 { out.push(".") }
+            out.push(parts[i])
+            i = i + 1
+        }
+        if parts.len() > 1 { out.push(".") }
+        out.push("${n + 1}")
+        return out
+    }
+    "${prerelease}.1"
+}
+
+// Bump kinds: "major", "minor", "patch", "prerelease", "release".
+// major/minor/patch drop prerelease and build metadata; when the
+// current version is already a prerelease of the bumped core (for
+// example patch-bumping 1.2.3-alpha.1, or minor-bumping
+// 1.3.0-alpha.1) the result is that core released in place.
+// "release" only strips prerelease/build. "prerelease" increments
+// the trailing numeric prerelease identifier (alpha.1 -> alpha.2,
+// alpha -> alpha.1); from a release version it moves to the next
+// patch with prerelease "alpha.1", or "<label>.1" when a label is
+// given to bump_version_with_label.
+pub fn bump_version_with_label(text: str, kind: str, label: str) -> Result<str, str> {
+    if !label.is_empty() {
+        let e = ident_error(label, true)
+        if !e.is_empty() || is_numeric_ident(label) {
+            return .Err("prerelease label is malformed: ${label}")
+        }
+    }
+    let v = match parse_semver(text) {
+        .Ok(parsed) => parsed,
+        .Err(m) => return .Err(m),
+    }
+    let pre = !v.prerelease.is_empty()
+    if kind == "major" {
+        if pre && v.minor == 0 && v.patch == 0 {
+            return .Ok("${v.major}.0.0")
+        }
+        return .Ok("${v.major + 1}.0.0")
+    }
+    if kind == "minor" {
+        if pre && v.patch == 0 {
+            return .Ok("${v.major}.${v.minor}.0")
+        }
+        return .Ok("${v.major}.${v.minor + 1}.0")
+    }
+    if kind == "patch" {
+        if pre {
+            return .Ok("${v.major}.${v.minor}.${v.patch}")
+        }
+        return .Ok("${v.major}.${v.minor}.${v.patch + 1}")
+    }
+    if kind == "release" {
+        return .Ok("${v.major}.${v.minor}.${v.patch}")
+    }
+    if kind == "prerelease" {
+        if pre {
+            let next = bump_prerelease_value(v.prerelease, label)
+            return .Ok("${v.major}.${v.minor}.${v.patch}-${next}")
+        }
+        let start = if label.is_empty() { "alpha.1" } else { "${label}.1" }
+        return .Ok("${v.major}.${v.minor}.${v.patch + 1}-${start}")
+    }
+    .Err("unknown bump kind: ${kind}")
+}
+
+pub fn bump_version(text: str, kind: str) -> Result<str, str> {
+    bump_version_with_label(text, kind, "")
+}
+
+// ---------- conventional commits ----------
+
+pub struct ConventionalCommit {
+    pub kind: str
+    pub scope: str
+    pub breaking: bool
+    pub description: str
+}
+
+// Parse "type(scope)!: description" plus BREAKING CHANGE /
+// BREAKING-CHANGE footers. The type must be lowercase letters.
+pub fn parse_conventional_commit(message: str) -> Result<ConventionalCommit, str> {
+    if message.is_empty() || message.len() > 65536 {
+        return .Err("commit message is empty or too large")
+    }
+    let lines = message.lines()
+    let first = lines[0].trim()
+    let colon = (try first.find(": ")).ok()
+    if colon is .None {
+        return .Err("commit is not conventional: ${first}")
+    }
+    let at = colon ?? 0
+    let head = first[0..at].clone()
+    let description = first[at + 2..first.len()].trim().clone()
+    if description.is_empty() {
+        return .Err("commit description is empty: ${first}")
+    }
+    let breaking = head.ends_with("!")
+        || message.contains("\nBREAKING CHANGE:")
+        || message.contains("\nBREAKING-CHANGE:")
+        || message.starts_with("BREAKING CHANGE:")
+    let bare = if head.ends_with("!") {
+        head[0..head.len() - 1].clone()
+    } else {
+        head.clone()
+    }
+    let kind = bare.clone()
+    let scope = ""
+    let open = (try bare.find("(")).ok()
+    if open is .Some(paren) {
+        if !bare.ends_with(")") {
+            return .Err("commit scope is malformed: ${first}")
+        }
+        kind = bare[0..paren].clone()
+        scope = bare[paren + 1..bare.len() - 1].clone()
+        if scope.is_empty() || scope.contains(" ") || has_control(scope)
+            || scope.contains("(") || scope.contains(")") {
+            return .Err("commit scope is malformed: ${first}")
+        }
+    }
+    if kind.is_empty() || kind.len() > 32 {
+        return .Err("commit type is malformed: ${first}")
+    }
+    let i: u64 = 0
+    loop {
+        if i >= kind.len() { break }
+        let b = kind.byte(i)
+        if b < 97 || b > 122 {
+            return .Err("commit type must be lowercase letters: ${first}")
+        }
+        i = i + 1
+    }
+    .Ok(ConventionalCommit {
+        kind: kind,
+        scope: scope,
+        breaking: breaking,
+        description: description,
+    })
+}
+
+// Next release version from the commits since the current one.
+// Breaking changes bump major (minor while major is 0), feat bumps
+// minor, fix/perf/revert bump patch. Non-conventional commits and
+// other types (docs, chore, test, ci, build, style, refactor) do
+// not trigger a release on their own. The current version must not
+// be a prerelease.
+pub fn next_version(current: str, commits: Vec<str>) -> Result<str, str> {
+    let v = match parse_semver(current) {
+        .Ok(parsed) => parsed,
+        .Err(m) => return .Err(m),
+    }
+    if !v.prerelease.is_empty() {
+        return .Err("current version is a prerelease: ${current}")
+    }
+    let level: u64 = 0
+    for message in commits {
+        let parsed = parse_conventional_commit(message)
+        match parsed {
+            .Ok(commit) => {
+                let mine: u64 = 0
+                if commit.breaking {
+                    mine = 3
+                } else if commit.kind == "feat" {
+                    mine = 2
+                } else if commit.kind == "fix" || commit.kind == "perf"
+                    || commit.kind == "revert" {
+                    mine = 1
+                }
+                if mine > level { level = mine }
+            },
+            .Err(_) => {},
+        }
+    }
+    if level == 0 {
+        return .Err("no releasable commits")
+    }
+    if level == 3 {
+        if v.major == 0 { return bump_version(current, "minor") }
+        return bump_version(current, "major")
+    }
+    if level == 2 { return bump_version(current, "minor") }
+    bump_version(current, "patch")
+}
+
+// ---------- changelog ----------
+
+pub struct ChangeEntry {
+    // Keep a Changelog section: Added, Changed, Deprecated,
+    // Removed, Fixed, or Security (lowercase and feat/fix/perf/
+    // refactor aliases are accepted and normalized).
+    pub section: str
+    pub text: str
+}
+
+pub fn ChangeEntry.new(section: str, text: str) -> ChangeEntry {
+    ChangeEntry { section: section.clone(), text: text.clone() }
+}
+
+priv fn canonical_section(section: str) -> str {
+    if section == "Added" || section == "added" || section == "feat" {
+        return "Added"
+    }
+    if section == "Changed" || section == "changed" || section == "perf"
+        || section == "refactor" {
+        return "Changed"
+    }
+    if section == "Deprecated" || section == "deprecated" {
+        return "Deprecated"
+    }
+    if section == "Removed" || section == "removed" {
+        return "Removed"
+    }
+    if section == "Fixed" || section == "fixed" || section == "fix" {
+        return "Fixed"
+    }
+    if section == "Security" || section == "security" {
+        return "Security"
+    }
+    ""
+}
+
+priv fn section_order() -> Vec<str> {
+    ["Added", "Changed", "Deprecated", "Removed", "Fixed", "Security"]
+}
+
+// Map commits to changelog entries. feat -> Added, fix -> Fixed,
+// perf/refactor/revert -> Changed; a breaking change lands in
+// Changed with a "Breaking: " prefix. docs/chore/test/ci/build/
+// style and non-conventional commits are omitted. A scope becomes a
+// "scope: " prefix on the entry text.
+pub fn changelog_entries_from_commits(commits: Vec<str>) -> Vec<ChangeEntry> {
+    let out = Vec.new<ChangeEntry>()
+    for message in commits {
+        let parsed = parse_conventional_commit(message)
+        match parsed {
+            .Ok(commit) => {
+                let section = ""
+                if commit.breaking {
+                    section = "Changed"
+                } else if commit.kind == "feat" {
+                    section = "Added"
+                } else if commit.kind == "fix" {
+                    section = "Fixed"
+                } else if commit.kind == "perf" || commit.kind == "refactor"
+                    || commit.kind == "revert" {
+                    section = "Changed"
+                }
+                if !section.is_empty() {
+                    let text = commit.description.clone()
+                    if !commit.scope.is_empty() {
+                        text = "${commit.scope}: ${text}"
+                    }
+                    if commit.breaking {
+                        text = "Breaking: ${text}"
+                    }
+                    out.push(ChangeEntry { section: section, text: text })
+                }
+            },
+            .Err(_) => {},
+        }
+    }
+    out
+}
+
+priv fn entries_changelog_error(entries: Vec<ChangeEntry>) -> str {
+    if entries.is_empty() { return "at least one changelog entry is required" }
+    if entries.len() > 1000 { return "too many changelog entries" }
+    let i: u64 = 0
+    loop {
+        if i >= entries.len() { break }
+        if canonical_section(entries[i].section).is_empty() {
+            return "unknown changelog section: ${entries[i].section}"
+        }
+        let text = entries[i].text.trim()
+        if text.is_empty() || text.len() > 1024 || has_control(entries[i].text) {
+            return "changelog entry text is malformed"
+        }
+        let j = i + 1
+        loop {
+            if j >= entries.len() { break }
+            if canonical_section(entries[j].section)
+                    == canonical_section(entries[i].section)
+                && entries[j].text.trim() == text {
+                return "duplicate changelog entry: ${text}"
+            }
+            j = j + 1
+        }
+        i = i + 1
+    }
+    ""
+}
+
+// One Keep a Changelog release section, sections in canonical
+// order, entries in input order within a section.
+pub fn changelog_section(version: str, date: str, entries: Vec<ChangeEntry>) -> Result<str, str> {
+    let v = match parse_semver(version) {
+        .Ok(parsed) => parsed,
+        .Err(m) => return .Err(m),
+    }
+    let e = date_error(date)
+    if !e.is_empty() { return .Err(e) }
+    e = entries_changelog_error(entries)
+    if !e.is_empty() { return .Err(e) }
+    let out = "## [${format_semver(v)}] - ${date}\n"
+    for section in section_order() {
+        let wrote_heading = false
+        for entry in entries {
+            if canonical_section(entry.section) == section {
+                if !wrote_heading {
+                    out.push("\n### ${section}\n\n")
+                    wrote_heading = true
+                }
+                out.push("- ${entry.text.trim()}\n")
+            }
+        }
+    }
+    .Ok(out)
+}
+
+// Versions already released in a changelog, in document order,
+// from "## [x.y.z]" headings (Unreleased is skipped).
+pub fn changelog_versions(text: str) -> Vec<str> {
+    let out = Vec.new<str>()
+    for line in text.lines() {
+        let trimmed = line.trim()
+        if trimmed.starts_with("## [") {
+            let close = (try trimmed.find("]")).ok()
+            if close is .Some(at) && at > 4 {
+                let version = trimmed[4..at].clone()
+                if version != "Unreleased" && is_valid_semver(version) {
+                    out.push(version)
+                }
+            }
+        }
+    }
+    out
+}
+
+// Insert a new release section into an existing changelog: after
+// the Unreleased section when present, else before the first
+// existing release, else appended. An empty changelog gets the
+// standard header. Releasing a version that already has a section
+// is an error.
+pub fn changelog_insert(existing: str, version: str, date: str, entries: Vec<ChangeEntry>) -> Result<str, str> {
+    let section = match changelog_section(version, date, entries) {
+        .Ok(v) => v,
+        .Err(m) => return .Err(m),
+    }
+    let wanted = match parse_semver(version) {
+        .Ok(v) => format_semver(v),
+        .Err(m) => return .Err(m),
+    }
+    for released in changelog_versions(existing) {
+        if released == wanted {
+            return .Err("changelog already has a section for ${wanted}")
+        }
+    }
+    if existing.trim().is_empty() {
+        return .Ok("# Changelog\n\nAll notable changes to this package are documented in this file.\nThe format follows Keep a Changelog, and versions follow semantic versioning.\n\n## [Unreleased]\n\n${section}")
+    }
+    let lines = existing.lines()
+    let insert_at = lines.len()
+    let in_unreleased = false
+    let i: u64 = 0
+    loop {
+        if i >= lines.len() { break }
+        let trimmed = lines[i].trim()
+        if trimmed.starts_with("## [Unreleased]") {
+            in_unreleased = true
+        } else if trimmed.starts_with("## [") {
+            insert_at = i
+            break
+        }
+        i = i + 1
+    }
+    if !in_unreleased && insert_at == lines.len() {
+        // No release headings at all: append after the existing text.
+        let base = existing.clone()
+        if !base.ends_with("\n") { base.push("\n") }
+        if !base.ends_with("\n\n") { base.push("\n") }
+        base.push(section)
+        return .Ok(base)
+    }
+    let out = ""
+    i = 0
+    loop {
+        if i >= insert_at { break }
+        out.push(lines[i])
+        out.push("\n")
+        i = i + 1
+    }
+    if !out.ends_with("\n\n") { out.push("\n") }
+    out.push(section)
+    out.push("\n")
+    loop {
+        if i >= lines.len() { break }
+        out.push(lines[i])
+        out.push("\n")
+        i = i + 1
+    }
+    .Ok(out)
+}
+
+// ---------- package.blood version ----------
+
+// The version declared by the single `version: "..."` line of a
+// package.blood manifest.
+pub fn package_version(package_text: str) -> Result<str, str> {
+    let found = ""
+    let count: u64 = 0
+    for line in package_text.lines() {
+        let trimmed = line.trim()
+        if trimmed.starts_with("version:") {
+            let rest = trimmed[8..trimmed.len()].trim()
+            if rest.len() < 2 || !rest.starts_with("\"")
+                || !rest.ends_with("\"") {
+                return .Err("package version line is malformed: ${line}")
+            }
+            found = rest[1..rest.len() - 1].clone()
+            count = count + 1
+        }
+    }
+    if count == 0 { return .Err("package text has no version line") }
+    if count > 1 { return .Err("package text has multiple version lines") }
+    match parse_semver(found) {
+        .Ok(v) => .Ok(format_semver(v)),
+        .Err(m) => .Err(m),
+    }
+}
+
+// Rewrite the version line, preserving the rest of the manifest
+// byte for byte (line endings become LF).
+pub fn set_package_version(package_text: str, new_version: str) -> Result<str, str> {
+    let wanted = match parse_semver(new_version) {
+        .Ok(v) => format_semver(v),
+        .Err(m) => return .Err(m),
+    }
+    let current = match package_version(package_text) {
+        .Ok(v) => v,
+        .Err(m) => return .Err(m),
+    }
+    let out = ""
+    for line in package_text.lines() {
+        let trimmed = line.trim()
+        if trimmed.starts_with("version:") {
+            let indent_len = line.len() - line.trim().len()
+            let indent = line[0..indent_len].clone()
+            out.push("${indent}version: \"${wanted}\"\n")
+        } else {
+            out.push(line)
+            out.push("\n")
+        }
+    }
+    if current.is_empty() { return .Err("unreachable") }
+    .Ok(out)
+}
+
+pub fn bump_package_text(package_text: str, kind: str) -> Result<str, str> {
+    let current = match package_version(package_text) {
+        .Ok(v) => v,
+        .Err(m) => return .Err(m),
+    }
+    let next = match bump_version(current, kind) {
+        .Ok(v) => v,
+        .Err(m) => return .Err(m),
+    }
+    set_package_version(package_text, next)
+}

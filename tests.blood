@@ -1,0 +1,453 @@
+namespace bloodstack_release
+
+fn ok_str(r: Result<str, str>) -> str {
+    match r { .Ok(v) => v.clone(), .Err(m) => "ERROR: ${m}" }
+}
+
+fn artifacts() -> Vec<Artifact> {
+    [
+        Artifact.new("dist/b.zip", bytes_of("abc")),
+        Artifact.new("dist/a.tar.gz", bytes_of("")),
+        Artifact.new("README.md", bytes_of("hello world")),
+    ]
+}
+
+fn sbom_fixture() -> Sbom {
+    let sbom = Sbom.new("app", "1.3.0", "2026-12-31T00:00:00Z")
+    sbom.serial_number = "urn:uuid:3e671687-395b-41f5-a30f-a58921a69b79"
+    let zeta = Component.new("zeta", "0.9.0")
+    zeta.license = "Apache-2.0 OR MIT"
+    let alpha = Component.new("alpha", "2.0.1")
+    alpha.purl = "pkg:generic/alpha@2.0.1"
+    alpha.license = "MIT"
+    alpha.supplier = "Example Inc"
+    alpha.sha256 = sha256_hex_str("abc")
+    sbom.components = [zeta, alpha]
+    sbom
+}
+
+fn provenance_fixture() -> Provenance {
+    let p = Provenance.new(
+        "https://builder.example.com/v1",
+        "https://example.com/buildtypes/blood/v1",
+    )
+    p.subjects = match provenance_subjects(artifacts()) {
+        .Ok(v) => v,
+        .Err(_) => Vec.new<ChecksumEntry>(),
+    }
+    p.invocation_id = "build-1"
+    p.started_on = "2026-12-31T00:00:00Z"
+    p.finished_on = "2026-12-31T00:02:30Z"
+    p.source_uri = "git+https://github.com/example/app"
+    p.source_git_commit = "0123456789abcdef0123456789abcdef01234567"
+    let tool = Material.new("https://example.com/toolchain.tar.gz", sha256_hex_str("tool"))
+    p.materials = [tool]
+    p.parameters = [NameValue.new("target", "release"), NameValue.new("channel", "stable")]
+    p
+}
+
+fn json_is_valid(text: str) -> bool {
+    let doc = (try std.json.Doc.parse(text)).ok()
+    doc is .Some(_)
+}
+
+// ---------- checksums ----------
+
+test "sha256 known vectors" {
+    assert sha256_hex_str("") == "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    assert sha256_hex_str("abc") == "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+    assert sha256_hex(bytes_of("hello world")) == "b94d27b9934d3e08a52e52d7da7dabfac484efe37a5380ee9088f7ace2efcde9"
+    assert is_sha256_hex(sha256_hex_str("x"))
+    assert !is_sha256_hex("BA7816BF8F01CFEA414140DE5DAE2223B00361A396177A9CB410FF61F20015AD")
+    assert !is_sha256_hex("abc")
+}
+
+test "manifest is sorted gnu format" {
+    let manifest = ok_str(checksums_manifest(artifacts()))
+    let expected = "b94d27b9934d3e08a52e52d7da7dabfac484efe37a5380ee9088f7ace2efcde9  README.md\ne3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855  dist/a.tar.gz\nba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad  dist/b.zip\n"
+    assert manifest == expected
+    assert manifest_sha256(manifest) == sha256_hex_str(expected)
+}
+
+test "manifest parse roundtrip and binary marker" {
+    let manifest = ok_str(checksums_manifest(artifacts()))
+    let parsed = parse_checksums_manifest("# release checksums\n\n${manifest}")
+    assert parsed is .Ok(v) && v.len() == 3 && v[0].name == "README.md"
+    let binary = "${sha256_hex_str("abc")} *dist/b.zip\r\n"
+    let parsed2 = parse_checksums_manifest(binary)
+    assert parsed2 is .Ok(v) && v.len() == 1 && v[0].size == 0
+    let rebuilt = match parsed {
+        .Ok(v) => ok_str(checksums_manifest_of_entries(v)),
+        .Err(m) => m,
+    }
+    assert rebuilt == manifest
+}
+
+test "manifest rejects malformed input" {
+    assert parse_checksums_manifest("") is .Err(_)
+    assert parse_checksums_manifest("xyz  a.txt\n") is .Err(_)
+    assert parse_checksums_manifest("${sha256_hex_str("a")} a.txt\n") is .Err(_)
+    assert parse_checksums_manifest("${sha256_hex_str("a")}\ta.txt\n") is .Err(_)
+    let upper = "BA7816BF8F01CFEA414140DE5DAE2223B00361A396177A9CB410FF61F20015AD  a.txt\n"
+    assert parse_checksums_manifest(upper) is .Err(_)
+    let dup = "${sha256_hex_str("a")}  a.txt\n${sha256_hex_str("b")}  a.txt\n"
+    assert parse_checksums_manifest(dup) is .Err(_)
+    assert checksums_manifest([Artifact.new("../evil", bytes_of("x"))]) is .Err(_)
+    assert checksums_manifest([Artifact.new("/abs/path", bytes_of("x"))]) is .Err(_)
+    assert checksums_manifest([Artifact.new("-rf", bytes_of("x"))]) is .Err(_)
+    assert checksums_manifest([Artifact.new("a//b", bytes_of("x"))]) is .Err(_)
+    assert checksums_manifest([Artifact.new("a\\b", bytes_of("x"))]) is .Err(_)
+    assert checksums_manifest(Vec.new<Artifact>()) is .Err(_)
+    let same: Vec<Artifact> = [Artifact.new("a.txt", bytes_of("1")), Artifact.new("a.txt", bytes_of("2"))]
+    assert checksums_manifest(same) is .Err(_)
+}
+
+test "verify report classifies every artifact" {
+    let manifest = ok_str(checksums_manifest(artifacts()))
+    let good = verify_checksums(manifest, artifacts())
+    assert good is .Ok(v) && v.ok && v.matched.len() == 3
+    let changed: Vec<Artifact> = [
+        Artifact.new("dist/b.zip", bytes_of("tampered")),
+        Artifact.new("dist/a.tar.gz", bytes_of("")),
+        Artifact.new("extra.txt", bytes_of("surprise")),
+    ]
+    let report = verify_checksums(manifest, changed)
+    assert report is .Ok(v) && !v.ok
+    match report {
+        .Ok(v) => {
+            assert v.matched.len() == 1 && v.matched[0] == "dist/a.tar.gz"
+            assert v.mismatched.len() == 1 && v.mismatched[0] == "dist/b.zip"
+            assert v.missing.len() == 1 && v.missing[0] == "README.md"
+            assert v.extra.len() == 1 && v.extra[0] == "extra.txt"
+        },
+        .Err(_) => assert false,
+    }
+    assert verify_checksums("not a manifest", artifacts()) is .Err(_)
+}
+
+// ---------- SBOM ----------
+
+test "cyclonedx sbom structure and ordering" {
+    let json = ok_str(sbom_cyclonedx_json(sbom_fixture()))
+    assert json_is_valid(json)
+    assert json.contains("\"bomFormat\": \"CycloneDX\"")
+    assert json.contains("\"specVersion\": \"1.5\"")
+    assert json.contains("\"serialNumber\": \"urn:uuid:3e671687-395b-41f5-a30f-a58921a69b79\"")
+    assert json.contains("\"bom-ref\": \"pkg:generic/alpha@2.0.1\"")
+    assert json.contains("\"alg\": \"SHA-256\"")
+    assert json.contains("\"expression\": \"Apache-2.0 OR MIT\"")
+    assert json.contains("\"supplier\": {\"name\": \"Example Inc\"}")
+    let alpha_at = (try json.find("\"name\": \"alpha\"")).ok() ?? 0
+    let zeta_at = (try json.find("\"name\": \"zeta\"")).ok() ?? 0
+    assert alpha_at > 0 && alpha_at < zeta_at
+    assert json.contains("\"dependsOn\": [\"pkg:generic/alpha@2.0.1\", \"zeta@0.9.0\"]")
+}
+
+test "spdx sbom structure" {
+    let json = ok_str(sbom_spdx_json(sbom_fixture()))
+    assert json_is_valid(json)
+    assert json.contains("\"spdxVersion\": \"SPDX-2.3\"")
+    assert json.contains("\"dataLicense\": \"CC0-1.0\"")
+    assert json.contains("\"documentNamespace\": \"https://spdx.org/spdxdocs/app-1.3.0\"")
+    assert json.contains("\"algorithm\": \"SHA256\"")
+    assert json.contains("\"referenceLocator\": \"pkg:generic/alpha@2.0.1\"")
+    assert json.contains("\"supplier\": \"Organization: Example Inc\"")
+    assert json.contains("\"relationshipType\": \"DESCRIBES\"")
+    assert json.contains("\"relationshipType\": \"DEPENDS_ON\"")
+    assert json.contains("\"licenseConcluded\": \"Apache-2.0 OR MIT\"")
+}
+
+test "sbom with no components and custom namespace" {
+    let sbom = Sbom.new("solo", "0.1.0", "2026-01-01T00:00:00Z")
+    sbom.document_namespace = "https://example.com/spdx/solo-0.1.0"
+    let cdx = ok_str(sbom_cyclonedx_json(sbom))
+    assert json_is_valid(cdx) && cdx.contains("\"components\": []")
+    let spdx = ok_str(sbom_spdx_json(sbom))
+    assert json_is_valid(spdx)
+    assert spdx.contains("\"documentNamespace\": \"https://example.com/spdx/solo-0.1.0\"")
+}
+
+test "sbom validation fails closed" {
+    let bad_time = Sbom.new("app", "1.0.0", "2026-13-01T00:00:00Z")
+    assert sbom_cyclonedx_json(bad_time) is .Err(_)
+    let offset_time = Sbom.new("app", "1.0.0", "2026-01-01T00:00:00+01:00")
+    assert sbom_cyclonedx_json(offset_time) is .Err(_)
+    let bad_serial = sbom_fixture()
+    bad_serial.serial_number = "not-a-uuid"
+    assert sbom_cyclonedx_json(bad_serial) is .Err(_)
+    let dup = sbom_fixture()
+    dup.components = [Component.new("alpha", "1.0.0"), Component.new("alpha", "1.0.0")]
+    assert sbom_spdx_json(dup) is .Err(_)
+    let bad_purl = sbom_fixture()
+    let c = Component.new("x", "1.0.0")
+    c.purl = "generic/x@1.0.0"
+    bad_purl.components = [c]
+    assert sbom_cyclonedx_json(bad_purl) is .Err(_)
+    let bad_kind = sbom_fixture()
+    let c2 = Component.new("x", "1.0.0")
+    c2.kind = "widget"
+    bad_kind.components = [c2]
+    assert sbom_cyclonedx_json(bad_kind) is .Err(_)
+    let bad_hash = sbom_fixture()
+    let c3 = Component.new("x", "1.0.0")
+    c3.sha256 = "deadbeef"
+    bad_hash.components = [c3]
+    assert sbom_spdx_json(bad_hash) is .Err(_)
+    let bad_license = sbom_fixture()
+    let c4 = Component.new("x", "1.0.0")
+    c4.license = "MIT; rm -rf"
+    bad_license.components = [c4]
+    assert sbom_cyclonedx_json(bad_license) is .Err(_)
+    assert validate_sbom(sbom_fixture()) is .Ok(_)
+}
+
+test "json escaping in sbom names" {
+    let sbom = Sbom.new("app \"quoted\" \\ name", "1.0.0", "2026-01-01T00:00:00Z")
+    let json = ok_str(sbom_cyclonedx_json(sbom))
+    assert json_is_valid(json)
+    assert json.contains("app \\\"quoted\\\" \\\\ name")
+}
+
+// ---------- provenance / DSSE ----------
+
+test "slsa provenance statement structure" {
+    let json = ok_str(provenance_statement_json(provenance_fixture()))
+    assert json_is_valid(json)
+    assert json.contains("\"_type\": \"https://in-toto.io/Statement/v1\"")
+    assert json.contains("\"predicateType\": \"https://slsa.dev/provenance/v1\"")
+    assert json.contains("\"name\": \"README.md\"")
+    assert json.contains("\"buildType\": \"https://example.com/buildtypes/blood/v1\"")
+    assert json.contains("\"channel\": \"stable\"")
+    assert json.contains("\"target\": \"release\"")
+    let channel_at = (try json.find("\"channel\"")).ok() ?? 0
+    let target_at = (try json.find("\"target\"")).ok() ?? 0
+    assert channel_at > 0 && channel_at < target_at
+    assert json.contains("\"uri\": \"git+https://github.com/example/app\"")
+    assert json.contains("\"gitCommit\": \"0123456789abcdef0123456789abcdef01234567\"")
+    assert json.contains("\"builder\": {\"id\": \"https://builder.example.com/v1\"}")
+    assert json.contains("\"invocationId\": \"build-1\"")
+    assert json.contains("\"startedOn\": \"2026-12-31T00:00:00Z\"")
+    assert json.contains("\"finishedOn\": \"2026-12-31T00:02:30Z\"")
+}
+
+test "provenance validation fails closed" {
+    let no_subjects = Provenance.new("https://builder.example.com/v1", "https://example.com/bt/v1")
+    assert provenance_statement_json(no_subjects) is .Err(_)
+    let bad_builder = provenance_fixture()
+    bad_builder.builder_id = "not a uri"
+    assert provenance_statement_json(bad_builder) is .Err(_)
+    let reversed = provenance_fixture()
+    reversed.finished_on = "2026-12-30T00:00:00Z"
+    assert provenance_statement_json(reversed) is .Err(_)
+    let bad_commit = provenance_fixture()
+    bad_commit.source_git_commit = "xyz"
+    assert provenance_statement_json(bad_commit) is .Err(_)
+    let dup_param = provenance_fixture()
+    dup_param.parameters = [NameValue.new("a", "1"), NameValue.new("a", "2")]
+    assert provenance_statement_json(dup_param) is .Err(_)
+    let dup_material = provenance_fixture()
+    dup_material.materials = [
+        Material.new("https://example.com/x", sha256_hex_str("1")),
+        Material.new("https://example.com/x", sha256_hex_str("2")),
+    ]
+    assert provenance_statement_json(dup_material) is .Err(_)
+    let source_dup = provenance_fixture()
+    source_dup.materials = [Material.new("git+https://github.com/example/app", sha256_hex_str("1"))]
+    assert provenance_statement_json(source_dup) is .Err(_)
+    assert validate_provenance(provenance_fixture()) is .Ok(_)
+}
+
+test "base64 strict roundtrip" {
+    assert base64_encode(bytes_of("hello")) == "aGVsbG8="
+    assert base64_encode(bytes_of("hi")) == "aGk="
+    assert base64_encode(bytes_of("h")) == "aA=="
+    let decoded = base64_decode("aGVsbG8=")
+    assert decoded is .Ok(v) && v.len() == 5
+    assert base64_decode("aGVsbG8") is .Err(_)
+    assert base64_decode("aGVs bG8=") is .Err(_)
+    assert base64_decode("aA=") is .Err(_)
+    assert base64_decode("aB==") is .Err(_)
+    assert base64_decode("") is .Err(_)
+}
+
+test "dsse pae and envelope" {
+    let pae = dsse_pae(DSSE_PAYLOAD_TYPE, bytes_of("{}"))
+    let pae_text = std.bytes.Bytes.new()
+    pae_text.push_bytes(pae)
+    assert (pae_text.to_str() ?? "") == "DSSEv1 28 application/vnd.in-toto+json 2 {}"
+    let sig = DsseSignature.new("key-1", base64_encode(bytes_of("signature-bytes")))
+    let envelope = ok_str(provenance_envelope_json(provenance_fixture(), [sig]))
+    assert json_is_valid(envelope)
+    assert envelope.contains("\"payloadType\": \"application/vnd.in-toto+json\"")
+    assert envelope.contains("\"keyid\": \"key-1\"")
+    let statement = ok_str(provenance_statement_json(provenance_fixture()))
+    assert envelope.contains(base64_encode(bytes_of(statement)))
+    assert dsse_envelope_json(bytes_of("{}"), "", Vec.new<DsseSignature>()) is .Err(_)
+    let bad_sig = DsseSignature.new("k", "not!base64")
+    assert dsse_envelope_json(bytes_of("{}"), "", [bad_sig]) is .Err(_)
+    assert dsse_envelope_json(Vec.new<u8>(), "", [DsseSignature.new("k", base64_encode(bytes_of("s")))]) is .Err(_)
+}
+
+// ---------- semver ----------
+
+test "semver parse and format" {
+    let v = parse_semver("v1.2.3-alpha.1+build.5")
+    assert v is .Ok(p) && p.major == 1 && p.minor == 2 && p.patch == 3
+    match v {
+        .Ok(p) => assert format_semver(p) == "1.2.3-alpha.1+build.5",
+        .Err(_) => assert false,
+    }
+    assert is_valid_semver("0.0.0")
+    assert !is_valid_semver("1.2")
+    assert !is_valid_semver("01.2.3")
+    assert !is_valid_semver("1.2.3-01")
+    assert !is_valid_semver("1.2.3-")
+    assert !is_valid_semver("1.2.3+")
+    assert !is_valid_semver("1.2.3.4")
+    assert !is_valid_semver("")
+    assert semver_is_prerelease("1.0.0-rc.1") is .Ok(true)
+    assert semver_is_prerelease("1.0.0") is .Ok(false)
+}
+
+test "semver precedence follows the spec chain" {
+    let chain = [
+        "1.0.0-alpha", "1.0.0-alpha.1", "1.0.0-alpha.beta", "1.0.0-beta",
+        "1.0.0-beta.2", "1.0.0-beta.11", "1.0.0-rc.1", "1.0.0",
+    ]
+    let i: u64 = 0
+    loop {
+        if i + 1 >= chain.len() { break }
+        assert compare_semver(chain[i], chain[i + 1]) is .Ok(-1)
+        assert compare_semver(chain[i + 1], chain[i]) is .Ok(1)
+        i = i + 1
+    }
+    assert compare_semver("1.0.0+build1", "1.0.0+build2") is .Ok(0)
+    assert compare_semver("2.0.0", "10.0.0") is .Ok(-1)
+    assert compare_semver("bad", "1.0.0") is .Err(_)
+}
+
+test "version bumping" {
+    assert bump_version("1.2.3", "major") is .Ok("2.0.0")
+    assert bump_version("1.2.3", "minor") is .Ok("1.3.0")
+    assert bump_version("1.2.3", "patch") is .Ok("1.2.4")
+    assert bump_version("1.2.3-alpha.1", "patch") is .Ok("1.2.3")
+    assert bump_version("1.3.0-alpha.1", "minor") is .Ok("1.3.0")
+    assert bump_version("1.2.3-alpha.1", "minor") is .Ok("1.3.0")
+    assert bump_version("2.0.0-rc.1", "major") is .Ok("2.0.0")
+    assert bump_version("1.2.3-rc.1+build", "release") is .Ok("1.2.3")
+    assert bump_version("1.2.3", "prerelease") is .Ok("1.2.4-alpha.1")
+    assert bump_version("1.2.4-alpha.1", "prerelease") is .Ok("1.2.4-alpha.2")
+    assert bump_version("1.2.4-alpha", "prerelease") is .Ok("1.2.4-alpha.1")
+    assert bump_version_with_label("1.2.3", "prerelease", "rc") is .Ok("1.2.4-rc.1")
+    assert bump_version_with_label("1.2.4-alpha.9", "prerelease", "rc") is .Ok("1.2.4-rc.1")
+    assert bump_version_with_label("1.2.4-rc.1", "prerelease", "rc") is .Ok("1.2.4-rc.2")
+    assert bump_version("1.2.3", "huge") is .Err(_)
+    assert bump_version("bad", "patch") is .Err(_)
+}
+
+// ---------- conventional commits / next version ----------
+
+test "conventional commit parsing" {
+    let c = parse_conventional_commit("feat(cli)!: add --json\n\nBREAKING CHANGE: output format changed")
+    assert c is .Ok(v) && v.kind == "feat" && v.scope == "cli" && v.breaking
+    let plain = parse_conventional_commit("fix: stop the leak")
+    assert plain is .Ok(v) && v.kind == "fix" && v.scope == "" && !v.breaking
+    let footer = parse_conventional_commit("refactor: tidy\n\nBREAKING-CHANGE: api moved")
+    assert footer is .Ok(v) && v.breaking
+    assert parse_conventional_commit("random message") is .Err(_)
+    assert parse_conventional_commit("Feat: capitalised") is .Err(_)
+    assert parse_conventional_commit("feat(): empty scope") is .Err(_)
+    assert parse_conventional_commit("feat: ") is .Err(_)
+}
+
+test "next version from commits" {
+    assert next_version("1.2.3", ["fix: a"]) is .Ok("1.2.4")
+    assert next_version("1.2.3", ["fix: a", "feat: b"]) is .Ok("1.3.0")
+    assert next_version("1.2.3", ["feat!: b"]) is .Ok("2.0.0")
+    assert next_version("0.2.3", ["feat!: b"]) is .Ok("0.3.0")
+    assert next_version("0.2.3", ["feat: b"]) is .Ok("0.3.0")
+    assert next_version("1.2.3", ["perf: faster"]) is .Ok("1.2.4")
+    assert next_version("1.2.3", ["docs: x", "chore: y", "random"]) is .Err(_)
+    assert next_version("1.2.3-alpha.1", ["feat: b"]) is .Err(_)
+}
+
+// ---------- changelog ----------
+
+test "changelog section grouping and order" {
+    let entries: Vec<ChangeEntry> = [
+        ChangeEntry.new("Fixed", "Stop the leak."),
+        ChangeEntry.new("feat", "Add --json output."),
+        ChangeEntry.new("security", "Rotate signing keys."),
+        ChangeEntry.new("Added", "Add --yaml output."),
+    ]
+    let section = ok_str(changelog_section("1.3.0", "2026-12-31", entries))
+    let expected = "## [1.3.0] - 2026-12-31\n\n### Added\n\n- Add --json output.\n- Add --yaml output.\n\n### Fixed\n\n- Stop the leak.\n\n### Security\n\n- Rotate signing keys.\n"
+    assert section == expected
+    assert changelog_section("1.3.0", "2026-02-30", entries) is .Err(_)
+    assert changelog_section("1.3.0", "2024-02-29", entries) is .Ok(_)
+    assert changelog_section("bad", "2026-12-31", entries) is .Err(_)
+    assert changelog_section("1.3.0", "2026-12-31", [ChangeEntry.new("Misc", "x")]) is .Err(_)
+    let dup: Vec<ChangeEntry> = [ChangeEntry.new("Added", "x"), ChangeEntry.new("added", "x")]
+    assert changelog_section("1.3.0", "2026-12-31", dup) is .Err(_)
+}
+
+test "changelog entries from commits" {
+    let commits: Vec<str> = [
+        "feat(cli): add --json output",
+        "fix: stop the leak",
+        "docs: refresh guide",
+        "chore: bump deps",
+        "feat(api)!: drop v1 endpoints",
+        "not conventional",
+    ]
+    let entries = changelog_entries_from_commits(commits)
+    assert entries.len() == 3
+    assert entries[0].section == "Added" && entries[0].text == "cli: add --json output"
+    assert entries[1].section == "Fixed"
+    assert entries[2].section == "Changed"
+    assert entries[2].text == "Breaking: api: drop v1 endpoints"
+}
+
+test "changelog insert after unreleased" {
+    let existing = "# Changelog\n\n## [Unreleased]\n\n## [1.2.0] - 2026-12-01\n\n### Added\n\n- First release.\n"
+    let entries: Vec<ChangeEntry> = [ChangeEntry.new("Added", "New thing.")]
+    let updated = ok_str(changelog_insert(existing, "1.3.0", "2026-12-31", entries))
+    let unreleased_at = (try updated.find("## [Unreleased]")).ok() ?? 0
+    let new_at = (try updated.find("## [1.3.0]")).ok() ?? 0
+    let old_at = (try updated.find("## [1.2.0]")).ok() ?? 0
+    assert unreleased_at < new_at && new_at < old_at
+    assert changelog_versions(updated).len() == 2
+    assert changelog_insert(updated, "1.3.0", "2027-01-01", entries) is .Err(_)
+}
+
+test "changelog insert into empty and heading-only files" {
+    let entries: Vec<ChangeEntry> = [ChangeEntry.new("Fixed", "A fix.")]
+    let fresh = ok_str(changelog_insert("", "0.1.0", "2026-12-31", entries))
+    assert fresh.starts_with("# Changelog\n")
+    assert fresh.contains("## [Unreleased]\n\n## [0.1.0] - 2026-12-31")
+    let heading_only = "# Changelog\n\nAll notable changes.\n"
+    let appended = ok_str(changelog_insert(heading_only, "0.1.0", "2026-12-31", entries))
+    assert appended.contains("All notable changes.\n\n## [0.1.0]")
+    let no_unreleased = "# Changelog\n\n## [1.0.0] - 2026-01-01\n\n### Added\n\n- Start.\n"
+    let inserted = ok_str(changelog_insert(no_unreleased, "1.0.1", "2026-12-31", entries))
+    let new_at = (try inserted.find("## [1.0.1]")).ok() ?? 0
+    let old_at = (try inserted.find("## [1.0.0]")).ok() ?? 0
+    assert new_at > 0 && new_at < old_at
+}
+
+// ---------- package.blood version ----------
+
+test "package version read, set, and bump" {
+    let pkg = "/// demo\nPackage {\n    name: \"demo\"\n    version: \"1.2.3\"\n    deps: []\n}\n"
+    assert package_version(pkg) is .Ok("1.2.3")
+    let bumped = ok_str(bump_package_text(pkg, "minor"))
+    assert bumped.contains("    version: \"1.3.0\"\n")
+    assert bumped.contains("    name: \"demo\"\n")
+    assert package_version(bumped) is .Ok("1.3.0")
+    let set = ok_str(set_package_version(pkg, "2.0.0-rc.1"))
+    assert package_version(set) is .Ok("2.0.0-rc.1")
+    assert package_version("Package { name: \"x\" }") is .Err(_)
+    assert set_package_version(pkg, "not-a-version") is .Err(_)
+    let twice = "version: \"1.0.0\"\nversion: \"2.0.0\"\n"
+    assert package_version(twice) is .Err(_)
+}

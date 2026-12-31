@@ -1,0 +1,515 @@
+namespace bloodstack_release
+
+// SLSA v1 provenance statements and DSSE envelopes.
+//
+// provenance_statement_json() emits an in-toto Statement v1 whose
+// predicate is a SLSA Provenance v1 predicate: subjects are the
+// release artifacts with SHA-256 digests, buildDefinition carries
+// the build type, external parameters, and resolved dependencies
+// (source repository plus materials), and runDetails carries the
+// builder id and invocation metadata.
+//
+// This package does not sign. To attest: compute
+// dsse_pae("application/vnd.in-toto+json", bytes_of(statement)),
+// sign those bytes with the builder's key (for example Ed25519 via
+// std.crypto), base64-encode the signature, and call
+// dsse_envelope_json() or provenance_envelope_json(). Verifiers
+// check the signature over the PAE, then the statement contents.
+
+pub struct Material {
+    pub uri: str
+    // Lowercase SHA-256 hex; may be "".
+    pub sha256: str
+    // Git commit id, 40 or 64 lowercase hex; may be "".
+    pub git_commit: str
+}
+
+pub fn Material.new(uri: str, sha256: str) -> Material {
+    Material { uri: uri.clone(), sha256: sha256.clone(), git_commit: "" }
+}
+
+pub struct NameValue {
+    pub name: str
+    pub value: str
+}
+
+pub fn NameValue.new(name: str, value: str) -> NameValue {
+    NameValue { name: name.clone(), value: value.clone() }
+}
+
+pub struct Provenance {
+    pub subjects: Vec<ChecksumEntry>
+    pub builder_id: str
+    pub build_type: str
+    pub invocation_id: str
+    // UTC RFC 3339; "" omits the field.
+    pub started_on: str
+    pub finished_on: str
+    // Source repository URI, recorded as a resolved dependency.
+    pub source_uri: str
+    pub source_git_commit: str
+    pub materials: Vec<Material>
+    pub parameters: Vec<NameValue>
+}
+
+pub fn Provenance.new(builder_id: str, build_type: str) -> Provenance {
+    Provenance {
+        subjects: Vec.new<ChecksumEntry>(),
+        builder_id: builder_id.clone(),
+        build_type: build_type.clone(),
+        invocation_id: "",
+        started_on: "",
+        finished_on: "",
+        source_uri: "",
+        source_git_commit: "",
+        materials: Vec.new<Material>(),
+        parameters: Vec.new<NameValue>(),
+    }
+}
+
+// Subjects for a provenance statement, straight from artifact bytes.
+pub fn provenance_subjects(artifacts: Vec<Artifact>) -> Result<Vec<ChecksumEntry>, str> {
+    checksum_entries(artifacts)
+}
+
+priv fn git_commit_error(commit: str) -> str {
+    if commit.is_empty() { return "" }
+    if commit.len() != 40 && commit.len() != 64 {
+        return "git commit must be 40 or 64 hex characters: ${commit}"
+    }
+    let i: u64 = 0
+    loop {
+        if i >= commit.len() { break }
+        let b = commit.byte(i)
+        let ok = is_digit(b) || (b >= 97 && b <= 102)
+        if !ok { return "git commit must be lowercase hex: ${commit}" }
+        i = i + 1
+    }
+    ""
+}
+
+priv fn material_error(m: Material) -> str {
+    let e = uri_error(m.uri)
+    if !e.is_empty() { return "material uri: ${e}" }
+    if !m.sha256.is_empty() && !is_sha256_hex(m.sha256) {
+        return "material sha256 is malformed: ${m.uri}"
+    }
+    git_commit_error(m.git_commit)
+}
+
+priv fn clone_material(m: Material) -> Material {
+    Material {
+        uri: m.uri.clone(),
+        sha256: m.sha256.clone(),
+        git_commit: m.git_commit.clone(),
+    }
+}
+
+priv fn sort_materials(materials: Vec<Material>) -> Vec<Material> {
+    let out = Vec.new<Material>()
+    for m in materials { out.push(clone_material(m)) }
+    let i: u64 = 1
+    loop {
+        if i >= out.len() { break }
+        let j = i
+        loop {
+            if j == 0 { break }
+            if str_compare(out[j].uri, out[j - 1].uri) >= 0 { break }
+            let tmp = clone_material(out[j])
+            out[j] = clone_material(out[j - 1])
+            out[j - 1] = tmp
+            j = j - 1
+        }
+        i = i + 1
+    }
+    out
+}
+
+priv fn clone_name_value(p: NameValue) -> NameValue {
+    NameValue { name: p.name.clone(), value: p.value.clone() }
+}
+
+priv fn sort_parameters(parameters: Vec<NameValue>) -> Vec<NameValue> {
+    let out = Vec.new<NameValue>()
+    for p in parameters { out.push(clone_name_value(p)) }
+    let i: u64 = 1
+    loop {
+        if i >= out.len() { break }
+        let j = i
+        loop {
+            if j == 0 { break }
+            if str_compare(out[j].name, out[j - 1].name) >= 0 { break }
+            let tmp = clone_name_value(out[j])
+            out[j] = clone_name_value(out[j - 1])
+            out[j - 1] = tmp
+            j = j - 1
+        }
+        i = i + 1
+    }
+    out
+}
+
+priv fn parameter_name_error(name: str) -> str {
+    if name.is_empty() || name.len() > 128 {
+        return "parameter name is malformed: ${name}"
+    }
+    let i: u64 = 0
+    loop {
+        if i >= name.len() { break }
+        let b = name.byte(i)
+        let ok = (b >= 65 && b <= 90) || (b >= 97 && b <= 122)
+            || is_digit(b) || b == 95 || b == 45 || b == 46
+        if !ok { return "parameter name is malformed: ${name}" }
+        i = i + 1
+    }
+    ""
+}
+
+priv fn provenance_error(p: Provenance) -> str {
+    let e = entries_error(p.subjects)
+    if !e.is_empty() { return "subjects: ${e}" }
+    e = uri_error(p.builder_id)
+    if !e.is_empty() { return "builder_id: ${e}" }
+    e = uri_error(p.build_type)
+    if !e.is_empty() { return "build_type: ${e}" }
+    if p.invocation_id.len() > 256 || p.invocation_id.contains(" ")
+        || has_control(p.invocation_id) {
+        return "invocation_id is malformed"
+    }
+    if !p.started_on.is_empty() {
+        e = timestamp_error(p.started_on)
+        if !e.is_empty() { return "started_on: ${e}" }
+    }
+    if !p.finished_on.is_empty() {
+        e = timestamp_error(p.finished_on)
+        if !e.is_empty() { return "finished_on: ${e}" }
+    }
+    if !p.started_on.is_empty() && !p.finished_on.is_empty()
+        && str_compare(p.finished_on, p.started_on) < 0 {
+        return "finished_on is before started_on"
+    }
+    if !p.source_uri.is_empty() {
+        e = uri_error(p.source_uri)
+        if !e.is_empty() { return "source_uri: ${e}" }
+    }
+    e = git_commit_error(p.source_git_commit)
+    if !e.is_empty() { return "source_git_commit: ${e}" }
+    if p.source_uri.is_empty() && !p.source_git_commit.is_empty() {
+        return "source_git_commit requires source_uri"
+    }
+    if p.materials.len() > 10000 { return "too many materials" }
+    let i: u64 = 0
+    loop {
+        if i >= p.materials.len() { break }
+        e = material_error(p.materials[i])
+        if !e.is_empty() { return e }
+        if p.materials[i].uri == p.source_uri && !p.source_uri.is_empty() {
+            return "material duplicates source_uri: ${p.source_uri}"
+        }
+        let j = i + 1
+        loop {
+            if j >= p.materials.len() { break }
+            if p.materials[j].uri == p.materials[i].uri {
+                return "duplicate material uri: ${p.materials[i].uri}"
+            }
+            j = j + 1
+        }
+        i = i + 1
+    }
+    if p.parameters.len() > 256 { return "too many parameters" }
+    i = 0
+    loop {
+        if i >= p.parameters.len() { break }
+        e = parameter_name_error(p.parameters[i].name)
+        if !e.is_empty() { return e }
+        if p.parameters[i].value.len() > 4096
+            || has_control(p.parameters[i].value) {
+            return "parameter value is malformed: ${p.parameters[i].name}"
+        }
+        let j = i + 1
+        loop {
+            if j >= p.parameters.len() { break }
+            if p.parameters[j].name == p.parameters[i].name {
+                return "duplicate parameter: ${p.parameters[i].name}"
+            }
+            j = j + 1
+        }
+        i = i + 1
+    }
+    ""
+}
+
+pub fn validate_provenance(p: Provenance) -> Result<(), str> {
+    let e = provenance_error(p)
+    if e.is_empty() { .Ok(()) } else { .Err(e) }
+}
+
+priv fn digest_json(sha256: str, git_commit: str) -> str {
+    let out = ""
+    out.push("{")
+    let wrote = false
+    if !git_commit.is_empty() {
+        out.push("\"gitCommit\": ${json_str(git_commit)}")
+        wrote = true
+    }
+    if !sha256.is_empty() {
+        if wrote { out.push(", ") }
+        out.push("\"sha256\": ${json_str(sha256)}")
+        wrote = true
+    }
+    out.push("}")
+    out
+}
+
+// in-toto Statement v1 with a SLSA Provenance v1 predicate,
+// pretty-printed deterministically: subjects sorted by name,
+// resolved dependencies sorted by URI (source first-class among
+// them), external parameters sorted by name.
+pub fn provenance_statement_json(p: Provenance) -> Result<str, str> {
+    let e = provenance_error(p)
+    if !e.is_empty() { return .Err(e) }
+    let subjects = sort_entries(p.subjects)
+    let deps = Vec.new<Material>()
+    if !p.source_uri.is_empty() {
+        deps.push(Material {
+            uri: p.source_uri.clone(),
+            sha256: "",
+            git_commit: p.source_git_commit.clone(),
+        })
+    }
+    for m in p.materials { deps.push(clone_material(m)) }
+    let dependencies = sort_materials(deps)
+    let parameters = sort_parameters(p.parameters)
+
+    let out = ""
+    out.push("{\n")
+    out.push("  \"_type\": \"https://in-toto.io/Statement/v1\",\n")
+    out.push("  \"subject\": [\n")
+    let i: u64 = 0
+    loop {
+        if i >= subjects.len() { break }
+        out.push("    {\"name\": ${json_str(subjects[i].name)}, \"digest\": {\"sha256\": ${json_str(subjects[i].sha256)}}}")
+        if i + 1 < subjects.len() { out.push(",") }
+        out.push("\n")
+        i = i + 1
+    }
+    out.push("  ],\n")
+    out.push("  \"predicateType\": \"https://slsa.dev/provenance/v1\",\n")
+    out.push("  \"predicate\": {\n")
+    out.push("    \"buildDefinition\": {\n")
+    out.push("      \"buildType\": ${json_str(p.build_type)},\n")
+    out.push("      \"externalParameters\": {")
+    if parameters.is_empty() {
+        out.push("},\n")
+    } else {
+        out.push("\n")
+        i = 0
+        loop {
+            if i >= parameters.len() { break }
+            out.push("        ${json_str(parameters[i].name)}: ${json_str(parameters[i].value)}")
+            if i + 1 < parameters.len() { out.push(",") }
+            out.push("\n")
+            i = i + 1
+        }
+        out.push("      },\n")
+    }
+    out.push("      \"internalParameters\": {},\n")
+    out.push("      \"resolvedDependencies\": [")
+    if dependencies.is_empty() {
+        out.push("]\n")
+    } else {
+        out.push("\n")
+        i = 0
+        loop {
+            if i >= dependencies.len() { break }
+            let d = dependencies[i]
+            out.push("        {\"uri\": ${json_str(d.uri)}")
+            if !d.sha256.is_empty() || !d.git_commit.is_empty() {
+                out.push(", \"digest\": ${digest_json(d.sha256, d.git_commit)}")
+            }
+            out.push("}")
+            if i + 1 < dependencies.len() { out.push(",") }
+            out.push("\n")
+            i = i + 1
+        }
+        out.push("      ]\n")
+    }
+    out.push("    },\n")
+    out.push("    \"runDetails\": {\n")
+    out.push("      \"builder\": {\"id\": ${json_str(p.builder_id)}}")
+    let has_metadata = !p.invocation_id.is_empty()
+        || !p.started_on.is_empty() || !p.finished_on.is_empty()
+    if has_metadata {
+        out.push(",\n      \"metadata\": {")
+        let wrote = false
+        if !p.invocation_id.is_empty() {
+            out.push("\"invocationId\": ${json_str(p.invocation_id)}")
+            wrote = true
+        }
+        if !p.started_on.is_empty() {
+            if wrote { out.push(", ") }
+            out.push("\"startedOn\": ${json_str(p.started_on)}")
+            wrote = true
+        }
+        if !p.finished_on.is_empty() {
+            if wrote { out.push(", ") }
+            out.push("\"finishedOn\": ${json_str(p.finished_on)}")
+            wrote = true
+        }
+        out.push("}\n")
+    } else {
+        out.push("\n")
+    }
+    out.push("    }\n")
+    out.push("  }\n")
+    out.push("}\n")
+    .Ok(out)
+}
+
+// ---------- base64 and DSSE ----------
+
+const B64: str = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/"
+
+// Standard base64 with padding, as DSSE envelopes carry.
+pub fn base64_encode(data: Vec<u8>) -> str {
+    let buf = std.bytes.Bytes.new()
+    let i: u64 = 0
+    loop {
+        if i >= data.len() { break }
+        let b0 = data[i].to_u64()
+        let has1 = i + 1 < data.len()
+        let has2 = i + 2 < data.len()
+        let b1 = if has1 { data[i + 1].to_u64() } else { 0 }
+        let b2 = if has2 { data[i + 2].to_u64() } else { 0 }
+        buf.push_byte(B64.byte(b0 >> 2))
+        buf.push_byte(B64.byte(((b0 & 3) << 4) | (b1 >> 4)))
+        if has1 {
+            buf.push_byte(B64.byte(((b1 & 15) << 2) | (b2 >> 6)))
+        } else {
+            buf.push_byte(61)
+        }
+        if has2 {
+            buf.push_byte(B64.byte(b2 & 63))
+        } else {
+            buf.push_byte(61)
+        }
+        i = i + 3
+    }
+    buf.to_str() ?? ""
+}
+
+priv fn b64_value(b: u8) -> i64 {
+    if b >= 65 && b <= 90 { (b - 65).to_i64() }
+    else if b >= 97 && b <= 122 { (b - 71).to_i64() }
+    else if b >= 48 && b <= 57 { (b + 4).to_i64() }
+    else if b == 43 { 62 }
+    else if b == 47 { 63 }
+    else { -1 }
+}
+
+// Strict base64: canonical padding, no whitespace, and re-encoding
+// the decoded bytes must reproduce the input exactly.
+pub fn base64_decode(s: str) -> Result<Vec<u8>, str> {
+    if s.is_empty() { return .Err("empty base64") }
+    if s.len() % 4 != 0 { return .Err("base64 length is not a multiple of 4") }
+    let padding: u64 = 0
+    if s.byte(s.len() - 1) == 61 { padding = padding + 1 }
+    if s.byte(s.len() - 2) == 61 { padding = padding + 1 }
+    let out = Vec.new<u8>()
+    let acc: u64 = 0
+    let nbits: u64 = 0
+    let i: u64 = 0
+    loop {
+        if i >= s.len() - padding { break }
+        let v = b64_value(s.byte(i))
+        if v < 0 { return .Err("invalid base64 character") }
+        acc = (acc << 6) | v.to_u64()
+        nbits = nbits + 6
+        if nbits >= 8 {
+            nbits = nbits - 8
+            out.push(((acc >> nbits) & 255).to_u8())
+        }
+        i = i + 1
+    }
+    if base64_encode(out) != s { return .Err("non-canonical base64") }
+    .Ok(out)
+}
+
+pub const DSSE_PAYLOAD_TYPE: str = "application/vnd.in-toto+json"
+
+// DSSE pre-authentication encoding: the exact bytes a signer signs.
+// "DSSEv1" SP len(type) SP type SP len(payload) SP payload.
+pub fn dsse_pae(payload_type: str, payload: Vec<u8>) -> Vec<u8> {
+    let buf = std.bytes.Bytes.new()
+    buf.push_str("DSSEv1 ${payload_type.len()} ")
+    buf.push_str(payload_type)
+    buf.push_str(" ${payload.len()} ")
+    buf.push_bytes(payload)
+    std.bytes.Bytes.into_vec(buf)
+}
+
+pub struct DsseSignature {
+    pub key_id: str
+    // Standard base64 signature over dsse_pae(payload_type, payload).
+    pub signature_b64: str
+}
+
+pub fn DsseSignature.new(key_id: str, signature_b64: str) -> DsseSignature {
+    DsseSignature {
+        key_id: key_id.clone(),
+        signature_b64: signature_b64.clone(),
+    }
+}
+
+// DSSE envelope JSON around an already-signed payload. An empty
+// payload_type means DSSE_PAYLOAD_TYPE. This only packages
+// signatures; it cannot create or verify them.
+pub fn dsse_envelope_json(payload: Vec<u8>, payload_type: str, signatures: Vec<DsseSignature>) -> Result<str, str> {
+    let kind = if payload_type.is_empty() {
+        DSSE_PAYLOAD_TYPE.clone()
+    } else {
+        payload_type.clone()
+    }
+    if kind.len() > 256 || kind.contains(" ") || has_control(kind) {
+        return .Err("payload type is malformed: ${kind}")
+    }
+    if payload.is_empty() { return .Err("payload is empty") }
+    if signatures.is_empty() { return .Err("at least one signature is required") }
+    if signatures.len() > 64 { return .Err("too many signatures") }
+    for sig in signatures {
+        if sig.key_id.len() > 256 || has_control(sig.key_id) {
+            return .Err("signature key_id is malformed")
+        }
+        let decoded = base64_decode(sig.signature_b64)
+        match decoded {
+            .Ok(_) => {},
+            .Err(m) => return .Err("signature is not valid base64: ${m}"),
+        }
+    }
+    let out = ""
+    out.push("{\n")
+    out.push("  \"payload\": ${json_str(base64_encode(payload))},\n")
+    out.push("  \"payloadType\": ${json_str(kind)},\n")
+    out.push("  \"signatures\": [\n")
+    let i: u64 = 0
+    loop {
+        if i >= signatures.len() { break }
+        out.push("    {\"keyid\": ${json_str(signatures[i].key_id)}, \"sig\": ${json_str(signatures[i].signature_b64)}}")
+        if i + 1 < signatures.len() { out.push(",") }
+        out.push("\n")
+        i = i + 1
+    }
+    out.push("  ]\n")
+    out.push("}\n")
+    .Ok(out)
+}
+
+// Statement plus envelope in one step, for callers who signed the
+// PAE of the statement this package generated.
+pub fn provenance_envelope_json(p: Provenance, signatures: Vec<DsseSignature>) -> Result<str, str> {
+    let statement = match provenance_statement_json(p) {
+        .Ok(v) => v,
+        .Err(m) => return .Err(m),
+    }
+    dsse_envelope_json(bytes_of(statement), DSSE_PAYLOAD_TYPE, signatures)
+}

@@ -1,0 +1,9 @@
+/// Supply-chain release tooling in pure Blood: SHA-256 checksums manifests, CycloneDX and SPDX SBOM JSON, SLSA-style provenance statements with DSSE envelopes, and semantic-version / changelog tooling.
+Package {
+    name: "bloodstack_release"
+    version: "0.1.0"
+    toolchain: "0.0.28"
+    entry: "bloodstack_release.main"
+    caps: [.Stdio]
+    deps: []
+}
