@@ -271,10 +271,11 @@ priv fn provenance_error(p: Provenance) -> str {
     for m in p.materials {
         e = material_error(m)
         if !e.is_empty() { return e }
-        if m.uri == p.source_uri && !p.source_uri.is_empty() {
+        if !p.source_uri.is_empty()
+            && uri_canonical_key(m.uri) == uri_canonical_key(p.source_uri) {
             return "material duplicates source_uri: ${p.source_uri}"
         }
-        material_uris.push(ascii_lower(m.uri))
+        material_uris.push(uri_canonical_key(m.uri))
     }
     let dup_material = first_duplicate(material_uris)
     if !dup_material.is_empty() {
@@ -483,7 +484,7 @@ pub fn base64_encode(data: Vec<u8>) -> str {
         }
         i = i + 3
     }
-    buf.to_str() ?? ""
+    bytes_str_or(buf, "!invalid-base64!")
 }
 
 priv fn b64_value(b: u8) -> i64 {
@@ -551,8 +552,12 @@ pub fn DsseSignature.new(key_id: str, signature_b64: str) -> DsseSignature {
 
 // DSSE envelope JSON around an already-signed payload. An empty
 // payload_type means DSSE_PAYLOAD_TYPE; any other payload type
-// is refused. This only packages signatures; it cannot create
-// or verify them.
+// is refused. This only packages signatures: packaging is NOT
+// verification, and an envelope from here proves nothing until a
+// verifier checks a signature over the PAE. Callers who hold the
+// signer's Ed25519 public key should use
+// dsse_envelope_json_verified_ed25519, which refuses to package
+// a signature that does not verify.
 pub fn dsse_envelope_json(payload: Vec<u8>, payload_type: str, signatures: Vec<DsseSignature>) -> Result<str, str> {
     let kind = if payload_type.is_empty() {
         DSSE_PAYLOAD_TYPE.clone()
@@ -566,6 +571,9 @@ pub fn dsse_envelope_json(payload: Vec<u8>, payload_type: str, signatures: Vec<D
         return .Err("payload type must be ${DSSE_PAYLOAD_TYPE}: ${kind}")
     }
     if payload.is_empty() { return .Err("payload is empty") }
+    if payload.len() > 16777216 {
+        return .Err("payload is too large: ${payload.len()} bytes")
+    }
     if signatures.is_empty() { return .Err("at least one signature is required") }
     if signatures.len() > 64 { return .Err("too many signatures") }
     let seen_keys = Vec.new<str>()
@@ -606,6 +614,69 @@ pub fn dsse_envelope_json(payload: Vec<u8>, payload_type: str, signatures: Vec<D
     out.push("  ]\n")
     out.push("}\n")
     .Ok(out)
+}
+
+// Verify one Ed25519 signature over the DSSE PAE of the payload.
+// The public key is the signer's raw 32-byte Ed25519 key; the
+// signature must decode to exactly 64 bytes. Anything else —
+// wrong key, wrong payload, forged or truncated signature — is
+// an error, never a packaged envelope.
+pub fn dsse_verify_ed25519(payload: Vec<u8>, payload_type: str, signature: DsseSignature, public_key: Vec<u8>) -> Result<(), str> {
+    let kind = if payload_type.is_empty() {
+        DSSE_PAYLOAD_TYPE.clone()
+    } else {
+        payload_type.clone()
+    }
+    if kind != DSSE_PAYLOAD_TYPE {
+        return .Err("payload type must be ${DSSE_PAYLOAD_TYPE}: ${kind}")
+    }
+    if payload.is_empty() || payload.len() > 16777216 {
+        return .Err("payload is empty or too large")
+    }
+    if public_key.len() != 32 {
+        return .Err("ed25519 public key must be 32 bytes")
+    }
+    let decoded = match base64_decode(signature.signature_b64) {
+        .Ok(bytes) => bytes,
+        .Err(m) => return .Err("signature is not valid base64: ${m}"),
+    }
+    if decoded.len() != 64 {
+        return .Err("ed25519 signature must be 64 bytes: ${decoded.len()}")
+    }
+    let key: [u8; 32] = [public_key[0], public_key[1], public_key[2],
+        public_key[3], public_key[4], public_key[5], public_key[6],
+        public_key[7], public_key[8], public_key[9], public_key[10],
+        public_key[11], public_key[12], public_key[13], public_key[14],
+        public_key[15], public_key[16], public_key[17], public_key[18],
+        public_key[19], public_key[20], public_key[21], public_key[22],
+        public_key[23], public_key[24], public_key[25], public_key[26],
+        public_key[27], public_key[28], public_key[29], public_key[30],
+        public_key[31]]
+    let pae = dsse_pae(kind, payload)
+    match std.crypto.ed25519_verify(key, pae, decoded) {
+        .Valid => .Ok(()),
+        .Invalid => .Err("ed25519 signature does not verify over the DSSE PAE"),
+    }
+}
+
+// Envelope JSON only when the named signature verifies under the
+// given Ed25519 public key. Use this — not dsse_envelope_json —
+// whenever the envelope will be treated as an attestation.
+pub fn dsse_envelope_json_verified_ed25519(payload: Vec<u8>, payload_type: str, signatures: Vec<DsseSignature>, key_id: str, public_key: Vec<u8>) -> Result<str, str> {
+    let found = false
+    for sig in signatures {
+        if sig.key_id == key_id {
+            found = true
+            match dsse_verify_ed25519(payload, payload_type, sig, public_key) {
+                .Ok(_) => {},
+                .Err(m) => return .Err(m),
+            }
+        }
+    }
+    if !found {
+        return .Err("no signature with key_id ${key_id} to verify")
+    }
+    dsse_envelope_json(payload, payload_type, signatures)
 }
 
 // Statement plus envelope in one step, for callers who signed the

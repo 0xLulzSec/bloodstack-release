@@ -19,11 +19,15 @@ scripts/release-gate.sh --write-checksums   # regenerate SHA256SUMS locally
 
 The gate fails closed on: root package gaining an `entry` or losing
 `caps: []`; tag != `package.blood` version; examples version drift;
-a non-empty Unreleased changelog section; top changelog release
+a non-empty Unreleased changelog section (any bullet style or
+prose, not just "- "); top changelog release
 heading != manifest version; toolchain 0.0.28 pin missing from
 `workspace.blood`, CI, README, or CHANGELOG; README install pin
-!= `@v<version>`; `SHA256SUMS` missing, incomplete (file-list
-comparison, not just content), stale, or failing `sha256sum -c`.
+!= `@v<version>` (including `@v0.1`-style and branch pins);
+duplicate manifest fields or block comments the gate parse
+could diverge on; symlinks, FIFOs, and other special files;
+`SHA256SUMS` missing, incomplete (file-list comparison, not
+just content), stale, or failing fd-pinned digest verification.
 With `--with-tests` it also runs `blood check`,
 `blood test --release`, the `examples/` demo, and a clean consumer
 that vendors this library as a workspace member. Note: a path
@@ -66,14 +70,13 @@ run by the local gate work:
   unwrapping, query/assignment and Basic-auth detection — not
   a proof that a value carries no secret.
 
-- This package packages DSSE envelopes; it does not sign and does
-  not verify signatures. Envelope validation now refuses empty or
-  duplicate key ids and implausibly short signatures, and
-  `validate_provenance_release` requires digest-pinned source and
-  materials, but cryptographic verification (and the signing
-  identity choice: OIDC keyless vs builder key) is a final-gate
-  decision. The example envelope uses a clearly-labelled demo
-  signature that is not a real signature.
+- This package packages DSSE envelopes and can verify Ed25519
+  signatures over the PAE (`dsse_verify_ed25519`,
+  `dsse_envelope_json_verified_ed25519`); it does not sign.
+  Plain `dsse_envelope_json` packaging is not verification.
+  The signing identity choice (OIDC keyless vs builder key)
+  is a final-gate decision. The example envelope uses a
+  clearly-labelled demo signature that is not a real signature.
 - SBOMs carry the transitive graph (`Component.depends_on`, root
   edges to direct components only, cycles refused); CycloneDX
   document `version` stays 1 per generated document, with
@@ -81,11 +84,10 @@ run by the local gate work:
 - CI supply chain is pinned: `actions/checkout` by full commit SHA
   (v4.4.0), the Blood installer downloaded to a file and verified
   against a pinned SHA-256 (`BLOOD_INSTALLER_SHA256`, fetched
-  2026-12-31) before it runs, runner `ubuntu-24.04`, `clang-18`.
+  2026-12-31) before it runs, runner `ubuntu-24.04`.
   The gate fails on a mutable action tag, a missing installer
-  checksum, `curl | sh`, or `ubuntu-latest`. Updating a pin is a
-  deliberate, reviewed change; apt package revisions within
-  `clang-18` still float with the Ubuntu archive.
+  checksum, curl-pipe-sh, or `ubuntu-latest`. Updating a pin is a
+  deliberate, reviewed change.
 - No GitHub Release job exists yet; creating one (with SBOM,
   provenance, and checksums as assets) is part of the approved
   publish step, not this local gate.

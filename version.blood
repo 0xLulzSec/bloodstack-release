@@ -107,10 +107,22 @@ pub fn parse_semver(text: str) -> Result<SemVer, str> {
     })
 }
 
+// The struct fields are public, so a caller can construct a
+// SemVer parse_semver would never produce. Formatting must not
+// splice unvalidated text into a document: a prerelease of
+// "x\n## [9.9.9]" injected a Markdown heading into every
+// changelog built from it. Invalid identifier lists are dropped
+// (core version only) instead of rendered.
 pub fn format_semver(v: SemVer) -> str {
     let out = "${v.major}.${v.minor}.${v.patch}"
-    if !v.prerelease.is_empty() { out.push("-${v.prerelease}") }
-    if !v.build_metadata.is_empty() { out.push("+${v.build_metadata}") }
+    if !v.prerelease.is_empty()
+        && dotted_idents_error(v.prerelease, true).is_empty() {
+        out.push("-${v.prerelease}")
+    }
+    if !v.build_metadata.is_empty()
+        && dotted_idents_error(v.build_metadata, false).is_empty() {
+        out.push("+${v.build_metadata}")
+    }
     out
 }
 
@@ -317,7 +329,7 @@ priv fn increment_numeric(ident: str) -> str {
             carry = false
         }
     }
-    let out = buf.to_str() ?? ident.clone()
+    let out = bytes_str_or(buf, ident)
     if carry { "1${out}" } else { out }
 }
 
@@ -419,6 +431,65 @@ pub struct ConventionalCommit {
 
 // Parse "type(scope)!: description" plus BREAKING CHANGE /
 // BREAKING-CHANGE footers. The type must be lowercase letters.
+// A BREAKING CHANGE footer is a footer, not any mention: the
+// line must start at column 0 after a blank line (the footer
+// block), outside a code fence. Quoted ("> BREAKING CHANGE:"),
+// indented, fenced, and subject-line mentions are examples in
+// prose and must not force a major bump.
+priv fn has_breaking_footer(message: str) -> bool {
+    let fence_state: u64 = 0
+    let prev_blank_or_footer = false
+    let idx: u64 = 0
+    for line in message.lines() {
+        let trimmed = line.trim()
+        let after = fence_state_after(line, fence_state)
+        fence_state = after / 2
+        if after % 2 == 1 {
+            prev_blank_or_footer = false
+            idx = idx + 1
+            continue
+        }
+        if fence_state != 0 {
+            idx = idx + 1
+            continue
+        }
+        if trimmed.is_empty() {
+            if idx > 0 { prev_blank_or_footer = true }
+            idx = idx + 1
+            continue
+        }
+        let is_breaking = (line.starts_with("BREAKING CHANGE: ")
+            && line.len() > 17)
+            || (line.starts_with("BREAKING-CHANGE: ")
+                && line.len() > 17)
+        if idx > 0 && prev_blank_or_footer && is_breaking {
+            return true
+        }
+        // Another footer line ("Reviewed-by: x") keeps the block
+        // open; any other prose line closes it.
+        let colon = (try line.find(": ")).ok()
+        let is_footer = if colon is .Some(at) && at > 0 && at <= 64 {
+            let token = line[0..at].clone()
+            let ok = true
+            let i: u64 = 0
+            loop {
+                if i >= token.len() { break }
+                let b = token.byte(i)
+                let good = (b >= 65 && b <= 90)
+                    || (b >= 97 && b <= 122) || is_digit(b) || b == 45
+                if !good { ok = false }
+                i = i + 1
+            }
+            ok
+        } else {
+            false
+        }
+        prev_blank_or_footer = prev_blank_or_footer && is_footer
+        idx = idx + 1
+    }
+    false
+}
+
 pub fn parse_conventional_commit(message: str) -> Result<ConventionalCommit, str> {
     if message.is_empty() || message.len() > 65536 {
         return .Err("commit message is empty or too large")
@@ -435,10 +506,7 @@ pub fn parse_conventional_commit(message: str) -> Result<ConventionalCommit, str
     if description.is_empty() {
         return .Err("commit description is empty: ${first}")
     }
-    let breaking = head.ends_with("!")
-        || message.contains("\nBREAKING CHANGE:")
-        || message.contains("\nBREAKING-CHANGE:")
-        || message.starts_with("BREAKING CHANGE:")
+    let breaking = head.ends_with("!") || has_breaking_footer(message)
     let bare = if head.ends_with("!") {
         head[0..head.len() - 1].clone()
     } else {
@@ -496,10 +564,7 @@ pub fn next_version(current: str, commits: Vec<str>) -> Result<str, str> {
     for message in commits {
         // A BREAKING CHANGE footer counts even when the subject is
         // not conventional; dropping it under-bumps the release.
-        if message.contains("\nBREAKING CHANGE:")
-            || message.contains("\nBREAKING-CHANGE:")
-            || message.starts_with("BREAKING CHANGE:")
-            || message.starts_with("BREAKING-CHANGE:") {
+        if has_breaking_footer(message) {
             level = 3
         }
         let parsed = parse_conventional_commit(message)
@@ -632,7 +697,7 @@ priv fn normalized_link_label(label: str) -> str {
         }
         i = i + 1
     }
-    buf.to_str() ?? ""
+    bytes_str_or(buf, label)
 }
 
 // A link reference definition line "[label]: dest" outside a
@@ -663,10 +728,142 @@ priv fn link_definition(trimmed: str) -> str {
     "${normalized}\n${bare}"
 }
 
+// Decode HTML entities the way a Markdown renderer does before
+// emitting an href: numeric (&#106; / &#x6a;) and the named
+// entities that can build a scheme or separator. Unknown or
+// malformed entities stay literal.
+priv fn decode_html_entities(s: str) -> str {
+    let buf = std.bytes.Bytes.new()
+    let i: u64 = 0
+    loop {
+        if i >= s.len() { break }
+        if s.byte(i) != 38 {
+            buf.push_byte(s.byte(i))
+            i = i + 1
+            continue
+        }
+        let semi = (try s.find_from(";", i)).ok()
+        let decoded_cp: i64 = -1
+        let entity_len: u64 = 0
+        if semi is .Some(at) && at > i + 1 && at - i <= 12 {
+            let body = s[i + 1..at].clone()
+            entity_len = at - i + 1
+            if body.starts_with("#x") || body.starts_with("#X") {
+                let value: u64 = 0
+                let ok = body.len() > 2
+                let j: u64 = 2
+                loop {
+                    if j >= body.len() { break }
+                    let digit = hex_value(body.byte(j))
+                    if digit < 0 { ok = false; break }
+                    value = value * 16 + digit.to_u64()
+                    if value > 1114111 { ok = false; break }
+                    j = j + 1
+                }
+                if ok { decoded_cp = value.to_i64() }
+            } else if body.starts_with("#") {
+                let value: u64 = 0
+                let ok = body.len() > 1
+                let j: u64 = 1
+                loop {
+                    if j >= body.len() { break }
+                    if !is_digit(body.byte(j)) { ok = false; break }
+                    value = value * 10 + (body.byte(j) - 48).to_u64()
+                    if value > 1114111 { ok = false; break }
+                    j = j + 1
+                }
+                if ok { decoded_cp = value.to_i64() }
+            } else {
+                decoded_cp = match body {
+                    "Tab" => 9,
+                    "NewLine" => 10,
+                    "colon" => 58,
+                    "sol" => 47,
+                    "bsol" => 92,
+                    "lt" => 60,
+                    "gt" => 62,
+                    "amp" => 38,
+                    "quot" => 34,
+                    "apos" => 39,
+                    "lpar" => 40,
+                    "rpar" => 41,
+                    "semi" => 59,
+                    "equals" => 61,
+                    "quest" => 63,
+                    "num" => 35,
+                    "percnt" => 37,
+                    _ => -1,
+                }
+            }
+        }
+        if decoded_cp >= 0 {
+            cred_push_utf8(mut buf, decoded_cp.to_u64())
+            i = i + entity_len
+        } else {
+            buf.push_byte(s.byte(i))
+            i = i + 1
+        }
+    }
+    bytes_str_or(buf, s)
+}
+
+// A link destination as the browser will read it: entities
+// decoded, backslash escapes of ASCII punctuation resolved,
+// tab/CR/LF removed anywhere (URL parsing strips them, so
+// "java<TAB>script:" is javascript:), leading C0/space stripped.
+priv fn normalized_link_dest(dest: str) -> str {
+    let decoded = decode_html_entities(dest)
+    let buf = std.bytes.Bytes.new()
+    let i: u64 = 0
+    loop {
+        if i >= decoded.len() { break }
+        let b = decoded.byte(i)
+        if b == 92 && i + 1 < decoded.len() {
+            let next = decoded.byte(i + 1)
+            let punct = (next >= 33 && next <= 47)
+                || (next >= 58 && next <= 64)
+                || (next >= 91 && next <= 96)
+                || (next >= 123 && next <= 126)
+            if punct {
+                buf.push_byte(next)
+                i = i + 2
+                continue
+            }
+        }
+        if b != 9 && b != 10 && b != 13 {
+            buf.push_byte(b)
+        }
+        i = i + 1
+    }
+    let cleaned = bytes_str_or(buf, decoded)
+    let start: u64 = 0
+    loop {
+        if start >= cleaned.len() || cleaned.byte(start) > 32 {
+            break
+        }
+        start = start + 1
+    }
+    let end = cleaned.len()
+    loop {
+        if end <= start || cleaned.byte(end - 1) > 32 { break }
+        end = end - 1
+    }
+    cleaned[start..end].clone()
+}
+
 priv fn link_dest_ok(dest: str) -> bool {
-    if dest.is_empty() { return false }
-    let lower = ascii_lower(dest)
+    let lower = ascii_lower(normalized_link_dest(dest))
+    if lower.is_empty() { return false }
     if lower.starts_with("//") { return false }
+    // Backslash is a path separator to URL parsers for special
+    // schemes ("/\evil.example" resolves protocol-relative);
+    // angle/quote characters mean the destination was never
+    // cleanly delimited. Neither belongs in a changelog link.
+    if lower.contains("\\") || lower.contains("<")
+        || lower.contains(">") || lower.contains("\"")
+        || lower.contains("'") || has_control(lower) {
+        return false
+    }
     if lower.starts_with("https://") || lower.starts_with("http://")
         || lower.starts_with("mailto:") {
         return true
@@ -684,6 +881,251 @@ priv fn link_dest_ok(dest: str) -> bool {
     true
 }
 
+// Mask code spans (backtick runs) with spaces, byte length
+// preserved: their content renders literally, so
+// "`<details/ontoggle=...>`" in an entry is documentation, not
+// raw HTML. An unmatched backtick run is literal text and masks
+// nothing. Backslash-escaped characters are not span delimiters.
+priv fn mask_code_spans(text: str) -> str {
+    let buf = std.bytes.Bytes.new()
+    let i: u64 = 0
+    loop {
+        if i >= text.len() { break }
+        let b = text.byte(i)
+        if b == 92 && i + 1 < text.len() {
+            buf.push_byte(b)
+            buf.push_byte(text.byte(i + 1))
+            i = i + 2
+            continue
+        }
+        if b != 96 {
+            buf.push_byte(b)
+            i = i + 1
+            continue
+        }
+        let run: u64 = 0
+        loop {
+            if i + run >= text.len() || text.byte(i + run) != 96 {
+                break
+            }
+            run = run + 1
+        }
+        // Find a closing run of exactly the same length.
+        let close_at = text.len()
+        let j = i + run
+        loop {
+            if j >= text.len() { break }
+            if text.byte(j) == 96 {
+                let closing: u64 = 0
+                loop {
+                    if j + closing >= text.len()
+                        || text.byte(j + closing) != 96 {
+                        break
+                    }
+                    closing = closing + 1
+                }
+                if closing == run {
+                    close_at = j
+                    break
+                }
+                j = j + closing
+            } else {
+                j = j + 1
+            }
+        }
+        if close_at < text.len() {
+            let k = i
+            loop {
+                if k >= close_at + run { break }
+                buf.push_byte(32)
+                k = k + 1
+            }
+            i = close_at + run
+        } else {
+            let k: u64 = 0
+            loop {
+                if k >= run { break }
+                buf.push_byte(96)
+                k = k + 1
+            }
+            i = i + run
+        }
+    }
+    bytes_str_or(buf, text)
+}
+
+// Raw HTML in a changelog entry: ANY tag-like "<" outside a
+// code span is refused, not a denylist of known-dangerous tags
+// ("<details/open/ontoggle=...>" and "<a/href=entity>" walked
+// straight past the old list). Plain comparisons ("a < b"),
+// escaped "\<", inline-link angle destinations, and https/http/
+// mailto/email autolinks stay legal.
+priv fn raw_html_error(masked: str) -> str {
+    let lower = ascii_lower(masked)
+    let i: u64 = 0
+    loop {
+        if i >= masked.len() { break }
+        let b = masked.byte(i)
+        if b == 92 && i + 1 < masked.len() {
+            i = i + 2
+            continue
+        }
+        // Inline link: skip an angle-bracket destination; the
+        // scheme check judges it separately.
+        if b == 93 && i + 1 < masked.len() && masked.byte(i + 1) == 40 {
+            let j = i + 2
+            loop {
+                if j < masked.len()
+                    && (masked.byte(j) == 32 || masked.byte(j) == 9) {
+                    j = j + 1
+                } else {
+                    break
+                }
+            }
+            if j < masked.len() && masked.byte(j) == 60 {
+                let close = (try masked.find_from(">", j)).ok()
+                if close is .Some(at) {
+                    i = at + 1
+                    continue
+                }
+            }
+            i = i + 2
+            continue
+        }
+        if b != 60 || i + 1 >= masked.len() {
+            i = i + 1
+            continue
+        }
+        let next = masked.byte(i + 1)
+        let tag_like = (next >= 65 && next <= 90)
+            || (next >= 97 && next <= 122)
+            || next == 47 || next == 33 || next == 63
+        if !tag_like {
+            i = i + 1
+            continue
+        }
+        // Autolink allowance: <https://...>, <http://...>,
+        // <mailto:...>, or an email address, with no spaces or
+        // quotes before the closing ">".
+        let close = (try masked.find_from(">", i)).ok()
+        if close is .Some(at) && at > i + 1 {
+            let inside = lower[i + 1..at].clone()
+            let clean = !inside.contains(" ") && !inside.contains("\t")
+                && !inside.contains("\"") && !inside.contains("'")
+                && !has_control(inside)
+            if clean && (inside.starts_with("https://")
+                || inside.starts_with("http://")
+                || inside.starts_with("mailto:")) {
+                i = at + 1
+                continue
+            }
+            if clean && inside.contains("@")
+                && !inside.contains(":") && !inside.contains("/") {
+                let domain = inside.split("@")
+                if domain.len() == 2 && domain[1].contains(".") {
+                    i = at + 1
+                    continue
+                }
+            }
+        }
+        return "changelog entry contains raw HTML: ${masked}"
+    }
+    ""
+}
+
+// One entry's rendered-text safety: no raw HTML, no unsafe
+// inline-link scheme (any spacing/angle/entity/backslash form),
+// no reference or shortcut links whose destination lives in a
+// definition this entry cannot see. Code spans are literal.
+priv fn changelog_text_error(text: str) -> str {
+    let masked = mask_code_spans(text)
+    let e = raw_html_error(masked)
+    if !e.is_empty() { return e }
+    let lower = ascii_lower(masked)
+    for bad in ["javascript:", "vbscript:", "data:text/html"] {
+        if lower.contains(bad) {
+            return "changelog entry contains an unsafe link scheme: ${text}"
+        }
+    }
+    let rest = lower.clone()
+    loop {
+        let at = (try rest.find("](")).ok()
+        if at is .None { break }
+        let dest_full = rest[(at ?? 0) + 2..rest.len()].clone()
+        // Trim before splitting: "[x]( //host)" and
+        // "[x]( javascript:...)" used to yield dest == ""
+        // and skip the scheme/protocol-relative checks.
+        // The angle form "[x](<dest>)" unwraps first, since
+        // its destination may itself contain ")".
+        let dest_trim = dest_full.trim()
+        let dest = if dest_trim.starts_with("<") {
+            let close = (try dest_trim.find(">")).ok()
+            if close is .Some(close_at) && close_at > 1 {
+                dest_trim[1..close_at].trim().clone()
+            } else if close is .Some(close_at) && close_at == 1 {
+                ""
+            } else {
+                dest_trim.split(")")[0].split(" ")[0]
+                    .split("\t")[0].trim().clone()
+            }
+        } else {
+            dest_trim.split(")")[0].split(" ")[0]
+                .split("\t")[0].trim().clone()
+        }
+        if !dest.is_empty() && !link_dest_ok(dest) {
+            return "changelog entry link scheme is not allowed: ${text}"
+        }
+        rest = dest_full
+    }
+    if masked.contains("][") {
+        return "changelog entry uses a reference-style link; use an inline https link: ${text}"
+    }
+    // Shortcut references ("see [guide]") resolve through a
+    // definition elsewhere in the document — invisible to a
+    // standalone section and to this entry. Bracketed prose must
+    // be escaped ("\[parser\]") or put in a code span; footnotes
+    // and the empty checkbox label stay legal.
+    let i: u64 = 0
+    loop {
+        if i >= masked.len() { break }
+        let b = masked.byte(i)
+        if b == 92 && i + 1 < masked.len() {
+            i = i + 2
+            continue
+        }
+        if b != 91 {
+            i = i + 1
+            continue
+        }
+        // Matching "]" with nested brackets counted.
+        let depth: u64 = 1
+        let j = i + 1
+        loop {
+            if j >= masked.len() || depth == 0 { break }
+            let c = masked.byte(j)
+            if c == 92 && j + 1 < masked.len() {
+                j = j + 2
+                continue
+            }
+            if c == 91 { depth = depth + 1 }
+            if c == 93 { depth = depth - 1 }
+            if depth > 0 { j = j + 1 }
+        }
+        if depth != 0 { break }
+        let label = masked[i + 1..j].clone()
+        let after = if j + 1 < masked.len() {
+            masked.byte(j + 1)
+        } else {
+            0
+        }
+        if after != 40 && !label.trim().is_empty()
+            && !label.starts_with("^") {
+            return "changelog entry uses a shortcut reference link; use an inline https link or escape the brackets: ${text}"
+        }
+        i = j + 1
+    }
+    ""
+}
 // Characters that let one rendered line masquerade as two, or a
 // heading hide from an ASCII scan: unicode line/paragraph
 // separators, NEL, zero-width space, BOM, bidi controls, and
@@ -748,61 +1190,14 @@ priv fn entries_changelog_error(entries: Vec<ChangeEntry>) -> str {
             return "changelog entry text is malformed"
         }
         // Entries render into published Markdown/HTML: no raw
-        // HTML, event handlers, or javascript:/data: links.
-        let lower = ascii_lower(text)
-        for bad in ["javascript:", "vbscript:", "data:text/html",
-            "<script", "<iframe", "<img", "<svg", "<object",
-            "<embed", "<form", "<a ", "<a>", "onerror=",
-            "onclick=", "onload="] {
-            if lower.contains(bad) {
-                return "changelog entry contains HTML or an unsafe link: ${text}"
-            }
-        }
-        let rest = lower.clone()
-        loop {
-            let at = (try rest.find("](")).ok()
-            if at is .None { break }
-            let dest_full = rest[(at ?? 0) + 2..rest.len()].clone()
-            // Trim before splitting: "[x]( //host)" and
-            // "[x]( javascript:...)" used to yield dest == ""
-            // and skip the scheme/protocol-relative checks.
-            // The angle form "[x](<dest>)" unwraps first, since
-            // its destination may itself contain ")".
-            let dest_trim = dest_full.trim()
-            let dest = if dest_trim.starts_with("<") {
-                let close = (try dest_trim.find(">")).ok()
-                if close is .Some(close_at) && close_at > 1 {
-                    dest_trim[1..close_at].trim().clone()
-                } else {
-                    dest_trim.split(")")[0].split(" ")[0]
-                        .split("\t")[0].trim().clone()
-                }
-            } else {
-                dest_trim.split(")")[0].split(" ")[0]
-                    .split("\t")[0].trim().clone()
-            }
-            if dest.starts_with("//") {
-                return "changelog entry link is protocol-relative: ${text}"
-            }
-            if dest.contains(":")
-                && !dest.starts_with("https://")
-                && !dest.starts_with("http://")
-                && !dest.starts_with("mailto:") {
-                return "changelog entry link scheme is not allowed: ${text}"
-            }
-            rest = dest_full
-        }
-        // Reference-style links ("[text][label]", "[label][]",
-        // "![alt][label]") resolve through a definition elsewhere
-        // in the document, so the destination is invisible here:
-        // a pre-planted "[label]: javascript:..." would render
-        // through an entry that looks clean. Inline links only.
-        if text.contains("][") {
-            return "changelog entry uses a reference-style link; use an inline https link: ${text}"
-        }
+        // HTML tag of any kind, no unsafe link scheme in any
+        // spacing/angle/entity/backslash form, no reference or
+        // shortcut links. Code spans render literally.
+        let text_error = changelog_text_error(text)
+        if !text_error.is_empty() { return text_error }
         // An entry that is itself a link definition plants a
         // target for every other reference in the document.
-        if !link_definition(text).is_empty() {
+        if !link_definition(mask_code_spans(text).trim()).is_empty() {
             return "changelog entry is a link reference definition: ${text}"
         }
         let j = i + 1
@@ -847,15 +1242,62 @@ pub fn changelog_section(version: str, date: str, entries: Vec<ChangeEntry>) -> 
     .Ok(out)
 }
 
-// Fenced code blocks (``` or ~~~) hide their contents from
-// heading scans: a "## [9.9.9]" inside an example is not a
-// release, and must not block or reorder a real insertion.
-priv fn fence_char(trimmed: str) -> str {
-    if trimmed.starts_with("```") { return "`" }
-    if trimmed.starts_with("~~~") { return "~" }
-    ""
+// Fenced code blocks hide their contents from heading scans: a
+// "## [9.9.9]" inside an example is not a release. Fence length
+// matters: a four-backtick fence is not closed by a
+// three-backtick line inside it, a closing fence carries no
+// info string, and a fence indented four or more spaces is an
+// indented code block, not a fence. State is encoded
+// char_code * 10000 + run_length (0 = outside a fence);
+// fence_state_after returns new_state * 2 + 1 when the line is
+// a fence marker, new_state * 2 otherwise.
+priv fn line_indent(line: str) -> u64 {
+    let indent: u64 = 0
+    let i: u64 = 0
+    loop {
+        if i >= line.len() { break }
+        let b = line.byte(i)
+        if b == 32 {
+            indent = indent + 1
+        } else if b == 9 {
+            indent = indent + 4 - indent % 4
+        } else {
+            break
+        }
+        i = i + 1
+    }
+    indent
 }
 
+priv fn fence_state_after(line: str, state: u64) -> u64 {
+    if line_indent(line) >= 4 { return state * 2 }
+    let trimmed = line.trim()
+    if trimmed.is_empty() { return state * 2 }
+    let first = trimmed.byte(0)
+    if first != 96 && first != 126 { return state * 2 }
+    let run: u64 = 0
+    loop {
+        if run >= trimmed.len() || trimmed.byte(run) != first {
+            break
+        }
+        run = run + 1
+    }
+    if run < 3 { return state * 2 }
+    let rest = trimmed[run..trimmed.len()].trim()
+    if state == 0 {
+        // Opening fence: a backtick fence's info string may not
+        // itself contain backticks.
+        if first == 96 && rest.contains("`") { return 0 }
+        return (first.to_u64() * 10000 + run) * 2 + 1
+    }
+    let open_char = state / 10000
+    let open_run = state % 10000
+    if first.to_u64() == open_char && run >= open_run
+        && rest.is_empty() {
+        return 1
+    }
+    state * 2
+}
 priv fn normalized_version(v: SemVer) -> str {
     let core = "${v.major}.${v.minor}.${v.patch}"
     if !v.prerelease.is_empty() { core.push("-${v.prerelease}") }
@@ -868,16 +1310,16 @@ priv fn normalized_version(v: SemVer) -> str {
 // is not a release heading.
 pub fn changelog_versions(text: str) -> Vec<str> {
     let out = Vec.new<str>()
-    let in_fence = ""
+    if text.len() > 4194304 { return out }
+    let fence_state: u64 = 0
     for line in text.lines() {
         let trimmed = line.trim()
-        let fence = fence_char(trimmed)
-        if !fence.is_empty() {
-            if in_fence.is_empty() { in_fence = fence }
-            else if in_fence == fence { in_fence = "" }
-            continue
-        }
-        if !in_fence.is_empty() { continue }
+        let after = fence_state_after(line, fence_state)
+        fence_state = after / 2
+        if after % 2 == 1 || fence_state != 0 { continue }
+        // Four or more spaces of indent is an indented code
+        // block: the "heading" inside it is example text.
+        if line_indent(line) >= 4 { continue }
         // Skeleton headings (NBSP/ZWSP/fullwidth/tab variants)
         // are releases to a reader; report them so a caller
         // comparing versions is not blind to a spoofed section.
@@ -892,8 +1334,10 @@ pub fn changelog_versions(text: str) -> Vec<str> {
             if close is .Some(at) && at > 4 {
                 let version = trimmed[4..at].clone()
                 let suffix = trimmed[at + 1..trimmed.len()].trim().clone()
-                if version != "Unreleased"
-                    && (suffix.is_empty() || suffix.starts_with("- ")) {
+                let suffix_ok = suffix.is_empty()
+                    || (suffix.len() == 12 && suffix.starts_with("- ")
+                        && date_error(suffix[2..suffix.len()].clone()).is_empty())
+                if version != "Unreleased" && suffix_ok {
                     match parse_semver(version) {
                         .Ok(v) => out.push(normalized_version(v)),
                         .Err(_) => {},
@@ -919,6 +1363,9 @@ pub fn changelog_insert(existing: str, version: str, date: str, entries: Vec<Cha
         .Ok(v) => normalized_version(v),
         .Err(m) => return .Err(m),
     }
+    if existing.len() > 4194304 {
+        return .Err("changelog is too large")
+    }
     if existing.trim().is_empty() {
         return .Ok("# Changelog\n\nAll notable changes to this package are documented in this file.\nThe format follows Keep a Changelog, and versions follow semantic versioning.\n\n## [Unreleased]\n\n${section}")
     }
@@ -929,24 +1376,23 @@ pub fn changelog_insert(existing: str, version: str, date: str, entries: Vec<Cha
     // the latest release. Anything else is refused instead of
     // splicing a section into a document we cannot trust.
     let lines = existing.lines()
-    let in_fence = ""
+    let fence_state: u64 = 0
     let unreleased_at = lines.len()
     let unreleased_count: u64 = 0
     let insert_at = lines.len()
     let heading_versions = Vec.new<str>()
-    let definition_labels = Vec.new<str>()
+    let definition_labels = Map.new<str, bool>()
     let i: u64 = 0
     loop {
         if i >= lines.len() { break }
         let trimmed = lines[i].trim()
-        let fence = fence_char(trimmed)
-        if !fence.is_empty() {
-            if in_fence.is_empty() { in_fence = fence }
-            else if in_fence == fence { in_fence = "" }
+        let after = fence_state_after(lines[i], fence_state)
+        fence_state = after / 2
+        if after % 2 == 1 || fence_state != 0 {
             i = i + 1
             continue
         }
-        if in_fence.is_empty() {
+        if line_indent(lines[i]) < 4 {
             if has_heading_spoof(lines[i])
                 && (heading_skeleton(trimmed).starts_with("## [")
                     || heading_skeleton(trimmed) == "## [unreleased]"
@@ -961,12 +1407,25 @@ pub fn changelog_insert(existing: str, version: str, date: str, entries: Vec<Cha
                 && trimmed != "## Unreleased" {
                 return .Err("changelog heading is not in canonical ## [version] form: ${trimmed}")
             }
-            if trimmed.starts_with("[") && i + 1 < lines.len() {
+            // Setext heading: a version/Unreleased line underlined
+            // by any run of "=" or "-" ("-", "--", "===", ...)
+            // is a heading to a renderer, whatever its length.
+            if i + 1 < lines.len() {
                 let underline = lines[i + 1].trim()
-                let close = (try trimmed.find("]")).ok()
-                if close is .Some(at) && at > 1
-                    && (underline.starts_with("===") || underline == "---") {
-                    let raw = trimmed[1..at].clone()
+                let underline_ok = !underline.is_empty()
+                    && (underline.replace("=", "").is_empty()
+                        || underline.replace("-", "").is_empty())
+                if underline_ok {
+                    let raw = if trimmed.starts_with("[") {
+                        let close = (try trimmed.find("]")).ok()
+                        if close is .Some(at) && at > 1 {
+                            trimmed[1..at].clone()
+                        } else {
+                            trimmed.clone()
+                        }
+                    } else {
+                        trimmed.split(" ")[0].clone()
+                    }
                     let is_release = match parse_semver(raw) {
                         .Ok(_) => true,
                         .Err(_) => ascii_lower(raw) == "unreleased",
@@ -986,8 +1445,11 @@ pub fn changelog_insert(existing: str, version: str, date: str, entries: Vec<Cha
                     let suffix = trimmed[at + 1..trimmed.len()].trim().clone()
                     match parse_semver(raw) {
                         .Ok(v) => {
-                            if !suffix.is_empty()
-                                && !suffix.starts_with("- ") {
+                            let suffix_ok = suffix.is_empty()
+                                || (suffix.len() == 12
+                                    && suffix.starts_with("- ")
+                                    && date_error(suffix[2..suffix.len()].clone()).is_empty())
+                            if !suffix_ok {
                                 return .Err("changelog release heading is malformed: ${trimmed}")
                             }
                             heading_versions.push(normalized_version(v))
@@ -1026,56 +1488,35 @@ pub fn changelog_insert(existing: str, version: str, date: str, entries: Vec<Cha
                 let label = parts[0].clone()
                 let dest = if parts.len() > 1 {
                     parts[1].clone()
-                } else { "".clone() }
-                if definition_labels.contains(label) {
+                } else { "" }
+                if definition_labels.lookup(label) is .Some(_) {
                     return .Err("changelog has a duplicate link definition: [${label}]")
                 }
                 if label == "unreleased" || label == ascii_lower(wanted) {
                     return .Err("changelog has a pre-planted link definition for [${label}]; add it after inserting the release")
                 }
-                if !label.starts_with("^") && !link_dest_ok(dest) {
+                if label.starts_with("^") {
+                    // Footnote body is rendered prose: it gets the
+                    // same raw-HTML / unsafe-link check as an entry.
+                    let close = (try trimmed.find("]:")).ok()
+                    if close is .Some(at) {
+                        let body = trimmed[at + 2..trimmed.len()].trim().clone()
+                        let body_error = changelog_text_error(body)
+                        if !body_error.is_empty() {
+                            return .Err("changelog footnote definition is unsafe: ${trimmed}")
+                        }
+                    }
+                } else if !link_dest_ok(dest) {
                     return .Err("changelog link definition has an unsafe destination: [${label}]: ${dest}")
                 }
-                definition_labels.push(label)
+                definition_labels.insert(label, true)
             }
         }
         i = i + 1
     }
-    // Shortcut references in the new entries ("see [label]")
-    // resolve through definitions already in the document; the
-    // entry alone does not show that destination, so a match is
-    // refused even when the definition itself is https.
-    for entry in entries {
-        let text = entry.text.trim()
-        let pos: u64 = 0
-        loop {
-            if pos >= text.len() { break }
-            if text.byte(pos) != 91 {
-                pos = pos + 1
-                continue
-            }
-            let close = pos + 1
-            loop {
-                if close >= text.len() || text.byte(close) == 93 {
-                    break
-                }
-                close = close + 1
-            }
-            if close >= text.len() { break }
-            let after = if close + 1 < text.len() {
-                text.byte(close + 1)
-            } else { 0 }
-            if after != 40 {
-                let label = normalized_link_label(
-                    text[pos + 1..close].clone())
-                if !label.is_empty() && !label.starts_with("^")
-                    && definition_labels.contains(label) {
-                    return .Err("changelog entry references a pre-existing link definition: [${label}]")
-                }
-            }
-            pos = close + 1
-        }
-    }
+    // Shortcut/reference links in the new entries are already
+    // refused by changelog_section above: their destination
+    // would come from a definition in this document.
     if unreleased_count > 1 {
         return .Err("changelog has multiple Unreleased sections")
     }
@@ -1105,26 +1546,65 @@ pub fn changelog_insert(existing: str, version: str, date: str, entries: Vec<Cha
             return .Err("new version ${wanted} is not newer than the latest release ${heading_versions[0]}")
         }
     }
+    // Unreleased must precede the latest release: an Unreleased
+    // section after it was never verified or emptied, so its
+    // draft would duplicate the new release.
+    if unreleased_count == 1 && insert_at != lines.len()
+        && unreleased_at > insert_at {
+        return .Err("changelog Unreleased section must come before the latest release")
+    }
     // Unreleased draft handling: the body is released into the
     // new section only when every draft bullet is among the
-    // entries being released. Unmatched draft content is an
-    // error, never silently deleted or spliced into the release.
+    // entries being released, in the same subsection, each entry
+    // consumed once. Unmatched draft content — prose, fences,
+    // indented code, unknown subsections — is an error, never
+    // silently deleted or spliced into the release.
     if unreleased_count == 1 {
         let body_end = if insert_at == lines.len() {
             lines.len()
         } else {
             insert_at
         }
+        let used = Vec.new<bool>()
+        for entry in entries {
+            if entry.text.is_empty() { used.push(true) }
+            else { used.push(false) }
+        }
+        let current_section = ""
         let j = unreleased_at + 1
         loop {
             if j >= body_end { break }
             let trimmed = lines[j].trim()
-            if !trimmed.is_empty() && !trimmed.starts_with("### ") {
-                if trimmed.starts_with("- ") {
+            if !trimmed.is_empty() {
+                if line_indent(lines[j]) >= 4 {
+                    return .Err("Unreleased section has draft content that is not a changelog entry: ${trimmed}")
+                }
+                if trimmed.starts_with("### ") {
+                    current_section = canonical_section(
+                        trimmed[4..trimmed.len()].trim().clone())
+                    if current_section.is_empty() {
+                        return .Err("Unreleased section has an unknown subsection: ${trimmed}")
+                    }
+                } else if trimmed.starts_with("- ")
+                    || trimmed.starts_with("* ")
+                    || trimmed.starts_with("+ ") {
+                    if current_section.is_empty() {
+                        return .Err("Unreleased draft entry is not under a subsection: ${trimmed}")
+                    }
                     let bullet = trimmed[2..trimmed.len()].trim().clone()
                     let matched = false
-                    for entry in entries {
-                        if entry.text.trim() == bullet { matched = true }
+                    let e_idx: u64 = 0
+                    loop {
+                        if e_idx >= entries.len() { break }
+                        if !used[e_idx]
+                            && canonical_section(entries[e_idx].section)
+                                == current_section
+                            && entries[e_idx].text.trim() == bullet {
+                            used[e_idx] = true
+                            matched = true
+                            break
+                        }
+                        e_idx = e_idx + 1
                     }
                     if !matched {
                         return .Err("Unreleased draft entry is not in the release entries: ${bullet}")
@@ -1173,31 +1653,85 @@ pub fn changelog_insert(existing: str, version: str, date: str, entries: Vec<Cha
 
 // ---------- package.blood version ----------
 
-// Which lines declare the package version. Lexical scan, not a
-// line grep: a "version:" line inside a string literal, a line
-// or block comment, or a nested block (a Dep { version: ... })
-// is not the package version and is ignored. When a Package
-// block exists, only a version line at its top level counts;
-// without one, bare top-level version lines count (legacy
-// fragments). Unterminated strings/comments, string
-// interpolation, and unbalanced braces are errors.
-priv fn package_version_lines(text: str) -> Result<Vec<bool>, str> {
-    let lines = text.lines()
-    let line_normal = Vec.new<bool>()
-    let line_in_package = Vec.new<bool>()
+// Token scan for the package version. Lexical, not a line grep:
+// a "version:" inside a string literal, a line or block
+// comment, or a nested block (a Dep { version: ... }) is not
+// the package version. One-line manifests
+// (Package { version: "1.0.0" }) and comment-prefixed fields
+// (/* pinned */ version: "1.0.0") parse the same as the
+// one-field-per-line form. When a Package block exists, only a
+// version field at its top level counts; without one, bare
+// top-level version fields count (legacy fragments).
+// Unterminated strings/comments, string interpolation, and
+// unbalanced braces are errors.
+priv struct PackageVersionSpan {
+    // Byte span of the version string content.
+    pub start: u64
+    pub end: u64
+    // True when captured at Package top level, false for a bare
+    // top-level (legacy) field.
+    pub in_package: bool
+}
+
+priv struct PackageScan {
+    pub saw_package: bool
+    pub spans: Vec<PackageVersionSpan>
+}
+
+// Skip whitespace and comments starting at pos; returns the
+// first significant byte offset, or text.len() + 1 on an
+// unterminated block comment.
+priv fn skip_ws_comments(text: str, start: u64) -> u64 {
+    let i = start
+    loop {
+        if i >= text.len() { return i }
+        let b = text.byte(i)
+        if b == 32 || b == 9 || b == 10 || b == 13 {
+            i = i + 1
+            continue
+        }
+        if b == 47 && i + 1 < text.len() && text.byte(i + 1) == 47 {
+            loop {
+                if i >= text.len() || text.byte(i) == 10 { break }
+                i = i + 1
+            }
+            continue
+        }
+        if b == 47 && i + 1 < text.len() && text.byte(i + 1) == 42 {
+            let depth: u64 = 1
+            i = i + 2
+            loop {
+                if i >= text.len() { return text.len() + 1 }
+                if text.byte(i) == 47 && i + 1 < text.len()
+                    && text.byte(i + 1) == 42 {
+                    depth = depth + 1
+                    i = i + 2
+                    continue
+                }
+                if text.byte(i) == 42 && i + 1 < text.len()
+                    && text.byte(i + 1) == 47 {
+                    depth = depth - 1
+                    i = i + 2
+                    if depth == 0 { break }
+                    continue
+                }
+                i = i + 1
+            }
+            continue
+        }
+        return i
+    }
+}
+
+priv fn package_version_scan(text: str) -> Result<PackageScan, str> {
+    let spans = Vec.new<PackageVersionSpan>()
     let state = "normal"
     let block_depth: u64 = 0
     let raw_hashes: u64 = 0
     let depth: u64 = 0
-    let in_package = false
-    let package_depth: u64 = 0
+    let package_depths = Vec.new<u64>()
     let saw_package = false
     let pending_package = false
-    let line_idx: u64 = 0
-    if !lines.is_empty() {
-        line_normal.push(true)
-        line_in_package.push(false)
-    }
     let i: u64 = 0
     loop {
         if i >= text.len() { break }
@@ -1208,11 +1742,6 @@ priv fn package_version_lines(text: str) -> Result<Vec<bool>, str> {
         if b == 10 {
             if state == "line" { state = "normal" }
             i = i + 1
-            line_idx = line_idx + 1
-            if line_idx < lines.len() {
-                line_normal.push(state == "normal")
-                line_in_package.push(in_package && depth == package_depth)
-            }
             continue
         }
         if state == "line" {
@@ -1308,9 +1837,8 @@ priv fn package_version_lines(text: str) -> Result<Vec<bool>, str> {
         if b == 123 {
             depth = depth + 1
             if pending_package {
-                in_package = true
+                package_depths.push(depth)
                 saw_package = true
-                package_depth = depth
                 pending_package = false
             }
             i = i + 1
@@ -1320,8 +1848,9 @@ priv fn package_version_lines(text: str) -> Result<Vec<bool>, str> {
             if depth == 0 {
                 return .Err("package text has unbalanced braces")
             }
-            if in_package && depth == package_depth {
-                in_package = false
+            if !package_depths.is_empty()
+                && depth == package_depths[package_depths.len() - 1] {
+                package_depths.pop() ?? 0
             }
             depth = depth - 1
             pending_package = false
@@ -1338,7 +1867,80 @@ priv fn package_version_lines(text: str) -> Result<Vec<bool>, str> {
                 if !ident { break }
                 i = i + 1
             }
-            pending_package = text[start..i] == "Package"
+            let word = text[start..i].clone()
+            pending_package = word == "Package"
+            if word == "version" {
+                let prev_is_dot = start > 0 && text.byte(start - 1) == 46
+                let at_package_top = !package_depths.is_empty()
+                    && depth == package_depths[package_depths.len() - 1]
+                let at_legacy_top = package_depths.is_empty()
+                    && depth == 0
+                if !prev_is_dot && (at_package_top || at_legacy_top) {
+                    let colon = skip_ws_comments(text, i)
+                    if colon > text.len() {
+                        return .Err("package text has an unterminated string or comment")
+                    }
+                    if colon < text.len() && text.byte(colon) == 58 {
+                        let value_at = skip_ws_comments(text, colon + 1)
+                        if value_at > text.len() {
+                            return .Err("package text has an unterminated string or comment")
+                        }
+                        if value_at >= text.len()
+                            || text.byte(value_at) != 34 {
+                            return .Err("package version field is malformed")
+                        }
+                        // String content span, escapes honored
+                        // for finding the closing quote.
+                        let j = value_at + 1
+                        let close_at = text.len()
+                        loop {
+                            if j >= text.len() { break }
+                            let c = text.byte(j)
+                            if c == 92 && j + 1 < text.len() {
+                                j = j + 2
+                                continue
+                            }
+                            if c == 34 {
+                                close_at = j
+                                break
+                            }
+                            if c == 10 { break }
+                            j = j + 1
+                        }
+                        if close_at >= text.len() {
+                            return .Err("package version field is malformed")
+                        }
+                        // After the value on the same line: comma,
+                        // closing brace, comment, newline, or EOF
+                        // — not junk. Fields are newline-separated
+                        // in package.blood, so the next field on
+                        // a following line is fine.
+                        let after = close_at + 1
+                        loop {
+                            if after >= text.len() { break }
+                            let c = text.byte(after)
+                            if c != 32 && c != 9 && c != 13 { break }
+                            after = after + 1
+                        }
+                        if after < text.len() {
+                            let c = text.byte(after)
+                            let comment = c == 47
+                                && after + 1 < text.len()
+                                && (text.byte(after + 1) == 47
+                                    || text.byte(after + 1) == 42)
+                            if c != 44 && c != 125 && c != 10
+                                && !comment {
+                                return .Err("package version field is malformed")
+                            }
+                        }
+                        spans.push(PackageVersionSpan {
+                            start: value_at + 1,
+                            end: close_at,
+                            in_package: at_package_top,
+                        })
+                    }
+                }
+            }
             continue
         }
         if b != 32 && b != 9 && b != 13 {
@@ -1352,108 +1954,72 @@ priv fn package_version_lines(text: str) -> Result<Vec<bool>, str> {
     if depth != 0 {
         return .Err("package text has unbalanced braces")
     }
-    let flags = Vec.new<bool>()
-    let idx: u64 = 0
-    loop {
-        if idx >= lines.len() { break }
-        let counted = idx < line_normal.len() && line_normal[idx]
-            && lines[idx].trim().starts_with("version:")
-            && (!saw_package || line_in_package[idx])
-        flags.push(counted)
-        idx = idx + 1
-    }
-    .Ok(flags)
+    .Ok(PackageScan { saw_package: saw_package, spans: spans })
 }
 
-// The version declared by the single top-level `version: "..."`
-// line of a package.blood manifest.
-pub fn package_version(package_text: str) -> Result<str, str> {
-    let flags = match package_version_lines(package_text) {
-        .Ok(v) => v,
-        .Err(m) => return .Err(m),
-    }
-    let found = ""
+// The single selected version span: Package-top-level fields
+// when a Package block exists, bare top-level fields otherwise.
+priv fn selected_version_span(scan: PackageScan) -> Result<PackageVersionSpan, str> {
+    let found = PackageVersionSpan { start: 0, end: 0, in_package: false }
     let count: u64 = 0
-    let idx: u64 = 0
-    for line in package_text.lines() {
-        let counted = idx < flags.len() && flags[idx]
-        idx = idx + 1
-        if counted {
-            let trimmed = line.trim()
-            let rest = trimmed[8..trimmed.len()].trim()
-            if rest.len() < 2 || !rest.starts_with("\"") {
-                return .Err("package version line is malformed: ${line}")
+    for span in scan.spans {
+        if span.in_package == scan.saw_package {
+            found = PackageVersionSpan {
+                start: span.start,
+                end: span.end,
+                in_package: span.in_package,
             }
-            let close = (try rest[1..rest.len()].find("\"")).ok()
-            if close is .None {
-                return .Err("package version line is malformed: ${line}")
-            }
-            let at = (close ?? 0) + 1
-            let suffix = rest[at + 1..rest.len()].trim()
-            if !suffix.is_empty() && suffix != ","
-                && !suffix.starts_with("//") && !suffix.starts_with(", //") {
-                return .Err("package version line is malformed: ${line}")
-            }
-            found = rest[1..at].clone()
             count = count + 1
         }
     }
     if count == 0 { return .Err("package text has no version line") }
-    if count > 1 { return .Err("package text has multiple version lines") }
-    match parse_semver(found) {
+    if count > 1 {
+        return .Err("package text has multiple version lines")
+    }
+    .Ok(found)
+}
+
+// The version declared by the single top-level `version: "..."`
+// field of a package.blood manifest.
+pub fn package_version(package_text: str) -> Result<str, str> {
+    let scan = match package_version_scan(package_text) {
+        .Ok(v) => v,
+        .Err(m) => return .Err(m),
+    }
+    let span = match selected_version_span(scan) {
+        .Ok(v) => v,
+        .Err(m) => return .Err(m),
+    }
+    match parse_semver(package_text[span.start..span.end].clone()) {
         .Ok(v) => .Ok(format_semver(v)),
         .Err(m) => .Err(m),
     }
 }
 
-// Rewrite the version line, preserving the rest of the manifest
-// byte for byte (line endings become LF). Only the counted
-// top-level version line is rewritten; version lines inside
-// strings, comments, or nested blocks are preserved as-is.
+// Rewrite the version field, preserving the rest of the
+// manifest byte for byte — including a missing final newline
+// and CRLF line endings. Only the version string content is
+// replaced; version fields inside strings, comments, or nested
+// blocks are preserved as-is.
 pub fn set_package_version(package_text: str, new_version: str) -> Result<str, str> {
     let wanted = match parse_semver(new_version) {
         .Ok(v) => format_semver(v),
         .Err(m) => return .Err(m),
     }
-    let current = match package_version(package_text) {
+    let scan = match package_version_scan(package_text) {
         .Ok(v) => v,
         .Err(m) => return .Err(m),
     }
-    let flags = match package_version_lines(package_text) {
+    let span = match selected_version_span(scan) {
         .Ok(v) => v,
         .Err(m) => return .Err(m),
     }
-    let out = ""
-    let idx: u64 = 0
-    for line in package_text.lines() {
-        let counted = idx < flags.len() && flags[idx]
-        idx = idx + 1
-        if counted {
-            let trimmed = line.trim()
-            // Leading whitespace only: trailing spaces or a comment
-            // must not leak into the indent (that used to splice
-            // content characters into the rewritten line).
-            let indent_len: u64 = 0
-            loop {
-                if indent_len >= line.len() { break }
-                let b = line.byte(indent_len)
-                if b != 32 && b != 9 { break }
-                indent_len = indent_len + 1
-            }
-            let indent = line[0..indent_len].clone()
-            let rest = trimmed[8..trimmed.len()].trim()
-            let close = (try rest[1..rest.len()].find("\"")).ok() ?? 0
-            let suffix = rest[close + 2..rest.len()].clone()
-            out.push("${indent}version: \"${wanted}\"${suffix}\n")
-        } else {
-            out.push(line)
-            out.push("\n")
-        }
+    match parse_semver(package_text[span.start..span.end].clone()) {
+        .Ok(_) => {},
+        .Err(m) => return .Err(m),
     }
-    if current.is_empty() { return .Err("unreachable") }
-    .Ok(out)
+    .Ok("${package_text[0..span.start]}${wanted}${package_text[span.end..package_text.len()]}")
 }
-
 pub fn bump_package_text(package_text: str, kind: str) -> Result<str, str> {
     let current = match package_version(package_text) {
         .Ok(v) => v,
