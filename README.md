@@ -80,7 +80,6 @@ outside the checkout are refused by the toolchain). No capabilities
 are required by the library itself; the demo entry point uses
 `Stdio`.
 
-
 ```blood
 Dep { name: "bloodstack_release", source: .Path { path: "../bloodstack-release" }, caps: [] }
 ```

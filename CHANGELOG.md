@@ -16,8 +16,9 @@ The format follows Keep a Changelog, and versions follow semantic versioning.
   leading space/tab or angle form (`[x]( //host)`,
   `[x]( javascript:...)`, `[x](<//host>)`) are refused
   instead of yielding an empty destination that skipped the
-  scheme checks; `SHA256SUMS` regenerated and no longer
-  lists `.github/workflows/ci.yml` (see RELEASE-GATE.md).
+  scheme checks; `SHA256SUMS` regenerated over every tracked
+  file including `.github/workflows/ci.yml` (remote workflow
+  content adopted locally before hashing; see RELEASE-GATE.md).
 
 - Differential-probe hardening, fail-closed (breaking for inputs
   that previously slipped through): checksum artifact names
