@@ -9,12 +9,14 @@ namespace bloodstack_release
 // (source repository plus materials), and runDetails carries the
 // builder id and invocation metadata.
 //
-// This package does not sign. To attest: compute
-// dsse_pae("application/vnd.in-toto+json", bytes_of(statement)),
-// sign those bytes with the builder's key (for example Ed25519 via
-// std.crypto), base64-encode the signature, and call
-// dsse_envelope_json() or provenance_envelope_json(). Verifiers
-// check the signature over the PAE, then the statement contents.
+// dsse_sign_ed25519() / dsse_sign_provenance_ed25519() sign the
+// DSSE PAE with a caller-supplied Ed25519 seed and self-verify;
+// dsse_fetch_verified_ed25519() strictly parses and verifies an
+// envelope before releasing its payload, statement fetch pins
+// the in-toto/SLSA shape and a monotonic sequence anchor, and
+// dsse_walk_verify() compares the signed subjects against a
+// caller-collected tree exactly. Key management and transport
+// stay with the caller (caps: []); every trust decision is here.
 
 pub struct Material {
     pub uri: str
@@ -687,4 +689,856 @@ pub fn provenance_envelope_json(p: Provenance, signatures: Vec<DsseSignature>) -
         .Err(m) => return .Err(m),
     }
     dsse_envelope_json(bytes_of(statement), DSSE_PAYLOAD_TYPE, signatures)
+}
+
+// ---------- DSSE sign / fetch / walk (fail-closed) ----------
+//
+// Signing is real Ed25519 over the DSSE PAE, self-verified before
+// the envelope is returned. Fetching is the inverse trust
+// decision: a strict JSON parse of the envelope (duplicate keys,
+// extra fields such as an injected "alg", a substituted
+// payloadType, non-canonical base64, and trailing data are all
+// refused) followed by Ed25519 verification; the payload is
+// released only when the named signature verifies. Statement
+// fetch additionally pins the in-toto/SLSA shape this package
+// emits and enforces a monotonic "sequence" external parameter
+// against caller-supplied rollback state. Walk compares the
+// signed subject set against a caller-collected tree exactly:
+// traversal paths, symlinks, extra/missing files, and digest
+// mismatches are errors. This package keeps caps: [] — it does
+// no network or filesystem IO; the caller transports envelope
+// bytes and collects tree entries, every trust decision above
+// happens here.
+
+pub struct DsseFetched {
+    pub payload: Vec<u8>
+    pub payload_type: str
+    pub key_id: str
+    // Statement sequence; 0 for a plain envelope fetch.
+    pub sequence: u64
+}
+
+pub struct WalkEntry {
+    pub path: str
+    // "file" or "dir"; anything else (symlink, fifo, device) is
+    // refused by dsse_walk_verify.
+    pub kind: str
+    pub data: Vec<u8>
+}
+
+pub fn WalkEntry.new(path: str, kind: str, data: Vec<u8>) -> WalkEntry {
+    WalkEntry { path: path.clone(), kind: kind.clone(), data: data.clone() }
+}
+
+pub fn WalkEntry.file(path: str, data: Vec<u8>) -> WalkEntry {
+    WalkEntry { path: path.clone(), kind: "file", data: data.clone() }
+}
+
+pub fn WalkEntry.dir(path: str) -> WalkEntry {
+    WalkEntry { path: path.clone(), kind: "dir", data: Vec.new<u8>() }
+}
+
+priv fn dsse_key_id_error(key_id: str) -> str {
+    if key_id.is_empty() || key_id.len() > 256 || has_control(key_id) {
+        return "signature key_id is malformed"
+    }
+    ""
+}
+
+// Sign payload with the Ed25519 seed (exactly 32 bytes, not all
+// zero) and return the envelope JSON. The signature is verified
+// against the derived public key before returning: a signing
+// fault can never produce an envelope this package would refuse.
+pub fn dsse_sign_ed25519(payload: Vec<u8>, payload_type: str, key_id: str, seed: Vec<u8>) -> Result<str, str> {
+    let e = dsse_key_id_error(key_id)
+    if !e.is_empty() { return .Err(e) }
+    if seed.len() != 32 {
+        return .Err("ed25519 seed must be 32 bytes: ${seed.len()}")
+    }
+    let all_zero = true
+    for b in seed {
+        if b != 0 { all_zero = false }
+    }
+    if all_zero {
+        return .Err("ed25519 seed must not be all zero (placeholder key)")
+    }
+    let kind = if payload_type.is_empty() {
+        DSSE_PAYLOAD_TYPE.clone()
+    } else {
+        payload_type.clone()
+    }
+    if kind != DSSE_PAYLOAD_TYPE {
+        return .Err("payload type must be ${DSSE_PAYLOAD_TYPE}: ${kind}")
+    }
+    if payload.is_empty() || payload.len() > 16777216 {
+        return .Err("payload is empty or too large")
+    }
+    let seed_arr: [u8; 32] = [seed[0], seed[1], seed[2], seed[3],
+        seed[4], seed[5], seed[6], seed[7], seed[8], seed[9],
+        seed[10], seed[11], seed[12], seed[13], seed[14], seed[15],
+        seed[16], seed[17], seed[18], seed[19], seed[20], seed[21],
+        seed[22], seed[23], seed[24], seed[25], seed[26], seed[27],
+        seed[28], seed[29], seed[30], seed[31]]
+    let pae = dsse_pae(kind, payload)
+    let signature = base64_encode(std.crypto.ed25519_sign(seed_arr, pae))
+    let public_key = vec_of_32(std.crypto.ed25519_public(seed_arr))
+    dsse_envelope_json_verified_ed25519(payload, kind,
+        [DsseSignature.new(key_id, signature)], key_id, public_key)
+}
+
+priv fn dsse_sequence_value(text: str) -> Result<u64, str> {
+    if text.is_empty() || text.len() > 19 {
+        return .Err("sequence is malformed: ${text}")
+    }
+    if text.len() > 1 && text.byte(0) == 48 {
+        return .Err("sequence has a leading zero: ${text}")
+    }
+    let value: u64 = 0
+    let i: u64 = 0
+    loop {
+        if i >= text.len() { break }
+        let b = text.byte(i)
+        if !is_digit(b) {
+            return .Err("sequence is not a decimal integer: ${text}")
+        }
+        let digit = (b - 48).to_u64()
+        if value > (18446744073709551615 - digit) / 10 {
+            return .Err("sequence overflows u64: ${text}")
+        }
+        value = value * 10 + digit
+        i = i + 1
+    }
+    if value == 0 {
+        return .Err("sequence must be at least 1")
+    }
+    .Ok(value)
+}
+
+// Sign a provenance statement. The statement must carry exactly
+// one external parameter named "sequence" with a decimal value
+// >= 1: that is the anti-rollback anchor fetch enforces, and an
+// unanchored attestation must not be signable through this path.
+pub fn dsse_sign_provenance_ed25519(p: Provenance, key_id: str, seed: Vec<u8>) -> Result<str, str> {
+    let sequences = Vec.new<str>()
+    for param in p.parameters {
+        if ascii_lower(param.name) == "sequence" {
+            if param.name != "sequence" {
+                return .Err("sequence parameter name must be exactly \"sequence\"")
+            }
+            sequences.push(param.value.clone())
+        }
+    }
+    if sequences.len() != 1 {
+        return .Err("provenance must carry exactly one sequence parameter")
+    }
+    match dsse_sequence_value(sequences[0]) {
+        .Ok(_) => {},
+        .Err(m) => return .Err(m),
+    }
+    let statement = match provenance_statement_json(p) {
+        .Ok(v) => v,
+        .Err(m) => return .Err(m),
+    }
+    dsse_sign_ed25519(bytes_of(statement), DSSE_PAYLOAD_TYPE, key_id, seed)
+}
+
+// --- strict JSON (envelope/statement shapes only) ---
+
+priv struct DsseJson {
+    pub kind: str
+    pub text: str
+    pub keys: Vec<str>
+    pub children: Vec<DsseJson>
+}
+
+priv struct DsseJsonParsed {
+    pub value: DsseJson
+    pub next: u64
+}
+
+priv struct DsseJsonString {
+    pub value: str
+    pub next: u64
+}
+
+priv fn dsse_json_skip_ws(text: str, pos: u64) -> u64 {
+    let i = pos
+    loop {
+        if i >= text.len() { break }
+        let b = text.byte(i)
+        if b == 32 || b == 9 || b == 10 || b == 13 {
+            i = i + 1
+        } else {
+            break
+        }
+    }
+    i
+}
+
+priv fn dsse_json_hex4(text: str, pos: u64) -> Result<u64, str> {
+    if pos + 4 > text.len() {
+        return .Err("truncated unicode escape in JSON string")
+    }
+    let value: u64 = 0
+    let i: u64 = 0
+    loop {
+        if i >= 4 { break }
+        let digit = hex_value(text.byte(pos + i))
+        if digit < 0 {
+            return .Err("invalid unicode escape in JSON string")
+        }
+        value = value * 16 + digit.to_u64()
+        i = i + 1
+    }
+    .Ok(value)
+}
+
+priv fn dsse_json_parse_string(text: str, pos: u64) -> Result<DsseJsonString, str> {
+    if pos >= text.len() || text.byte(pos) != 34 {
+        return .Err("expected JSON string")
+    }
+    let buf = std.bytes.Bytes.new()
+    let i = pos + 1
+    loop {
+        if i >= text.len() {
+            return .Err("unterminated JSON string")
+        }
+        let b = text.byte(i)
+        if b == 34 {
+            let value = bytes_str_or(buf, "!invalid-json-string!")
+            if value == "!invalid-json-string!" {
+                return .Err("JSON string is not valid UTF-8")
+            }
+            return .Ok(DsseJsonString { value: value, next: i + 1 })
+        }
+        if b < 32 {
+            return .Err("control character in JSON string")
+        }
+        if b != 92 {
+            buf.push_byte(b)
+            i = i + 1
+            continue
+        }
+        if i + 1 >= text.len() {
+            return .Err("unterminated JSON escape")
+        }
+        let esc = text.byte(i + 1)
+        if esc == 34 { buf.push_byte(34); i = i + 2 }
+        else if esc == 92 { buf.push_byte(92); i = i + 2 }
+        else if esc == 47 { buf.push_byte(47); i = i + 2 }
+        else if esc == 98 { buf.push_byte(8); i = i + 2 }
+        else if esc == 102 { buf.push_byte(12); i = i + 2 }
+        else if esc == 110 { buf.push_byte(10); i = i + 2 }
+        else if esc == 114 { buf.push_byte(13); i = i + 2 }
+        else if esc == 116 { buf.push_byte(9); i = i + 2 }
+        else if esc == 117 {
+            let cp = match dsse_json_hex4(text, i + 2) {
+                .Ok(v) => v,
+                .Err(m) => return .Err(m),
+            }
+            i = i + 6
+            if cp >= 55296 && cp <= 56319 {
+                // High surrogate: a low surrogate must follow.
+                if i + 6 > text.len() || text.byte(i) != 92
+                    || text.byte(i + 1) != 117 {
+                    return .Err("lone surrogate in JSON string")
+                }
+                let low = match dsse_json_hex4(text, i + 2) {
+                    .Ok(v) => v,
+                    .Err(m) => return .Err(m),
+                }
+                if low < 56320 || low > 57343 {
+                    return .Err("lone surrogate in JSON string")
+                }
+                let full = 65536 + (cp - 55296) * 1024 + (low - 56320)
+                cred_push_utf8(mut buf, full)
+                i = i + 6
+            } else if cp >= 56320 && cp <= 57343 {
+                return .Err("lone surrogate in JSON string")
+            } else {
+                cred_push_utf8(mut buf, cp)
+            }
+        } else {
+            return .Err("invalid JSON escape")
+        }
+    }
+}
+
+priv fn dsse_json_parse_value(text: str, pos: u64, depth: u64) -> Result<DsseJsonParsed, str> {
+    if depth > 32 {
+        return .Err("JSON nesting is too deep")
+    }
+    let i = dsse_json_skip_ws(text, pos)
+    if i >= text.len() {
+        return .Err("unexpected end of JSON")
+    }
+    let b = text.byte(i)
+    if b == 123 {
+        let keys = Vec.new<str>()
+        let children = Vec.new<DsseJson>()
+        let j = dsse_json_skip_ws(text, i + 1)
+        if j < text.len() && text.byte(j) == 125 {
+            return .Ok(DsseJsonParsed {
+                value: DsseJson { kind: "object", text: "", keys: keys, children: children },
+                next: j + 1,
+            })
+        }
+        loop {
+            let key = match dsse_json_parse_string(text, dsse_json_skip_ws(text, j)) {
+                .Ok(v) => v,
+                .Err(m) => return .Err(m),
+            }
+            if keys.contains(key.value) {
+                return .Err("duplicate JSON object key: ${key.value}")
+            }
+            let colon = dsse_json_skip_ws(text, key.next)
+            if colon >= text.len() || text.byte(colon) != 58 {
+                return .Err("expected ':' in JSON object")
+            }
+            let child = match dsse_json_parse_value(text, colon + 1, depth + 1) {
+                .Ok(v) => v,
+                .Err(m) => return .Err(m),
+            }
+            keys.push(key.value)
+            children.push(child.value)
+            j = dsse_json_skip_ws(text, child.next)
+            if j >= text.len() {
+                return .Err("unterminated JSON object")
+            }
+            if text.byte(j) == 125 {
+                return .Ok(DsseJsonParsed {
+                    value: DsseJson { kind: "object", text: "", keys: keys, children: children },
+                    next: j + 1,
+                })
+            }
+            if text.byte(j) != 44 {
+                return .Err("expected ',' in JSON object")
+            }
+            j = j + 1
+            if keys.len() > 10000 {
+                return .Err("JSON object has too many keys")
+            }
+        }
+    }
+    if b == 91 {
+        let children = Vec.new<DsseJson>()
+        let j = dsse_json_skip_ws(text, i + 1)
+        if j < text.len() && text.byte(j) == 93 {
+            return .Ok(DsseJsonParsed {
+                value: DsseJson { kind: "array", text: "", keys: Vec.new<str>(), children: children },
+                next: j + 1,
+            })
+        }
+        loop {
+            let child = match dsse_json_parse_value(text, j, depth + 1) {
+                .Ok(v) => v,
+                .Err(m) => return .Err(m),
+            }
+            children.push(child.value)
+            if children.len() > 10000 {
+                return .Err("JSON array is too large")
+            }
+            j = dsse_json_skip_ws(text, child.next)
+            if j >= text.len() {
+                return .Err("unterminated JSON array")
+            }
+            if text.byte(j) == 93 {
+                return .Ok(DsseJsonParsed {
+                    value: DsseJson { kind: "array", text: "", keys: Vec.new<str>(), children: children },
+                    next: j + 1,
+                })
+            }
+            if text.byte(j) != 44 {
+                return .Err("expected ',' in JSON array")
+            }
+            j = j + 1
+        }
+    }
+    if b == 34 {
+        let parsed = match dsse_json_parse_string(text, i) {
+            .Ok(v) => v,
+            .Err(m) => return .Err(m),
+        }
+        return .Ok(DsseJsonParsed {
+            value: DsseJson { kind: "string", text: parsed.value, keys: Vec.new<str>(), children: Vec.new<DsseJson>() },
+            next: parsed.next,
+        })
+    }
+    if text[i..text.len()].starts_with("true") {
+        return .Ok(DsseJsonParsed {
+            value: DsseJson { kind: "bool", text: "true", keys: Vec.new<str>(), children: Vec.new<DsseJson>() },
+            next: i + 4,
+        })
+    }
+    if text[i..text.len()].starts_with("false") {
+        return .Ok(DsseJsonParsed {
+            value: DsseJson { kind: "bool", text: "false", keys: Vec.new<str>(), children: Vec.new<DsseJson>() },
+            next: i + 5,
+        })
+    }
+    if text[i..text.len()].starts_with("null") {
+        return .Ok(DsseJsonParsed {
+            value: DsseJson { kind: "null", text: "null", keys: Vec.new<str>(), children: Vec.new<DsseJson>() },
+            next: i + 4,
+        })
+    }
+    if b == 45 || is_digit(b) {
+        let j = i
+        if text.byte(j) == 45 { j = j + 1 }
+        if j >= text.len() || !is_digit(text.byte(j)) {
+            return .Err("malformed JSON number")
+        }
+        if text.byte(j) == 48 {
+            j = j + 1
+        } else {
+            loop {
+                if j >= text.len() || !is_digit(text.byte(j)) { break }
+                j = j + 1
+            }
+        }
+        if j < text.len() && text.byte(j) == 46 {
+            j = j + 1
+            if j >= text.len() || !is_digit(text.byte(j)) {
+                return .Err("malformed JSON number")
+            }
+            loop {
+                if j >= text.len() || !is_digit(text.byte(j)) { break }
+                j = j + 1
+            }
+        }
+        if j < text.len() && (text.byte(j) == 101 || text.byte(j) == 69) {
+            j = j + 1
+            if j < text.len() && (text.byte(j) == 43 || text.byte(j) == 45) {
+                j = j + 1
+            }
+            if j >= text.len() || !is_digit(text.byte(j)) {
+                return .Err("malformed JSON number")
+            }
+            loop {
+                if j >= text.len() || !is_digit(text.byte(j)) { break }
+                j = j + 1
+            }
+        }
+        return .Ok(DsseJsonParsed {
+            value: DsseJson { kind: "number", text: text[i..j].clone(), keys: Vec.new<str>(), children: Vec.new<DsseJson>() },
+            next: j,
+        })
+    }
+    .Err("unexpected character in JSON")
+}
+
+priv fn dsse_json_parse_document(text: str) -> Result<DsseJson, str> {
+    if text.is_empty() || text.len() > 25165824 {
+        return .Err("JSON document is empty or too large")
+    }
+    let parsed = match dsse_json_parse_value(text, 0, 0) {
+        .Ok(v) => v,
+        .Err(m) => return .Err(m),
+    }
+    if dsse_json_skip_ws(text, parsed.next) != text.len() {
+        return .Err("trailing data after JSON document")
+    }
+    .Ok(parsed.value)
+}
+
+priv fn dsse_json_field_index(obj: DsseJson, key: str) -> i64 {
+    let i: u64 = 0
+    loop {
+        if i >= obj.keys.len() { break }
+        if obj.keys[i] == key { return i.to_i64() }
+        i = i + 1
+    }
+    -1
+}
+
+priv fn dsse_json_exact_keys(obj: DsseJson, wanted: Vec<str>) -> str {
+    if obj.kind != "object" {
+        return "expected JSON object"
+    }
+    if obj.keys.len() != wanted.len() {
+        return "JSON object has missing or extra keys"
+    }
+    for key in wanted {
+        if dsse_json_field_index(obj, key) < 0 {
+            return "JSON object is missing key: ${key}"
+        }
+    }
+    ""
+}
+
+priv fn dsse_json_string_field(obj: DsseJson, key: str) -> Result<str, str> {
+    let index = dsse_json_field_index(obj, key)
+    if index < 0 {
+        return .Err("JSON object is missing key: ${key}")
+    }
+    let child = obj.children[index.to_u64()]
+    if child.kind != "string" {
+        return .Err("JSON field must be a string: ${key}")
+    }
+    .Ok(child.text.clone())
+}
+
+// Fetch and verify a DSSE envelope: strict shape, pinned
+// payloadType (no algorithm/type substitution — an injected
+// "alg" field is an extra key and refused), canonical base64,
+// and Ed25519 verification under the caller's public key for
+// exactly the named key_id. The payload is returned only on
+// success; every other outcome is an error.
+pub fn dsse_fetch_verified_ed25519(envelope_json: str, key_id: str, public_key: Vec<u8>) -> Result<DsseFetched, str> {
+    let e = dsse_key_id_error(key_id)
+    if !e.is_empty() { return .Err(e) }
+    if public_key.len() != 32 {
+        return .Err("ed25519 public key must be 32 bytes")
+    }
+    let doc = match dsse_json_parse_document(envelope_json) {
+        .Ok(v) => v,
+        .Err(m) => return .Err(m),
+    }
+    e = dsse_json_exact_keys(doc, ["payload", "payloadType", "signatures"])
+    if !e.is_empty() { return .Err("dsse envelope: ${e}") }
+    let payload_b64 = match dsse_json_string_field(doc, "payload") {
+        .Ok(v) => v,
+        .Err(m) => return .Err(m),
+    }
+    let payload_type = match dsse_json_string_field(doc, "payloadType") {
+        .Ok(v) => v,
+        .Err(m) => return .Err(m),
+    }
+    if payload_type != DSSE_PAYLOAD_TYPE {
+        return .Err("payload type must be ${DSSE_PAYLOAD_TYPE}: ${payload_type}")
+    }
+    let payload = match base64_decode(payload_b64) {
+        .Ok(v) => v,
+        .Err(m) => return .Err("payload is not canonical base64: ${m}"),
+    }
+    if payload.is_empty() || payload.len() > 16777216 {
+        return .Err("payload is empty or too large")
+    }
+    let sig_index = dsse_json_field_index(doc, "signatures")
+    let signatures = doc.children[sig_index.to_u64()]
+    if signatures.kind != "array" || signatures.children.is_empty()
+        || signatures.children.len() > 64 {
+        return .Err("dsse envelope signatures must be an array of 1..64")
+    }
+    let seen_keys = Vec.new<str>()
+    let matched = Vec.new<DsseSignature>()
+    for entry in signatures.children {
+        e = dsse_json_exact_keys(entry, ["keyid", "sig"])
+        if !e.is_empty() { return .Err("dsse signature: ${e}") }
+        let entry_key = match dsse_json_string_field(entry, "keyid") {
+            .Ok(v) => v,
+            .Err(m) => return .Err(m),
+        }
+        let entry_sig = match dsse_json_string_field(entry, "sig") {
+            .Ok(v) => v,
+            .Err(m) => return .Err(m),
+        }
+        e = dsse_key_id_error(entry_key)
+        if !e.is_empty() { return .Err(e) }
+        if seen_keys.contains(entry_key) {
+            return .Err("duplicate signature key_id: ${entry_key}")
+        }
+        seen_keys.push(entry_key.clone())
+        let decoded = match base64_decode(entry_sig) {
+            .Ok(v) => v,
+            .Err(m) => return .Err("signature is not canonical base64: ${m}"),
+        }
+        if entry_key == key_id {
+            if decoded.len() != 64 {
+                return .Err("ed25519 signature must be 64 bytes: ${decoded.len()}")
+            }
+            matched.push(DsseSignature.new(entry_key, entry_sig))
+        } else if decoded.len() < 32 || decoded.len() > 4096 {
+            return .Err("signature length is implausible: ${decoded.len()} bytes")
+        }
+    }
+    if matched.len() != 1 {
+        return .Err("no signature with key_id ${key_id} to verify")
+    }
+    match dsse_verify_ed25519(payload, payload_type, matched[0], public_key) {
+        .Ok(_) => {},
+        .Err(m) => return .Err(m),
+    }
+    .Ok(DsseFetched {
+        payload: payload,
+        payload_type: payload_type,
+        key_id: key_id.clone(),
+        sequence: 0,
+    })
+}
+
+priv struct DsseStatement {
+    pub sequence: u64
+    pub subjects: Vec<ChecksumEntry>
+}
+
+priv fn dsse_parse_statement(payload: Vec<u8>) -> Result<DsseStatement, str> {
+    let buf = std.bytes.Bytes.new()
+    buf.push_bytes(payload)
+    let text = match (try buf.to_str()).ok() {
+        .Some(s) => s,
+        .None => return .Err("statement payload is not valid UTF-8"),
+    }
+    let doc = match dsse_json_parse_document(text) {
+        .Ok(v) => v,
+        .Err(m) => return .Err(m),
+    }
+    let e = dsse_json_exact_keys(doc,
+        ["_type", "subject", "predicateType", "predicate"])
+    if !e.is_empty() { return .Err("statement: ${e}") }
+    let statement_type = match dsse_json_string_field(doc, "_type") {
+        .Ok(v) => v,
+        .Err(m) => return .Err(m),
+    }
+    if statement_type != "https://in-toto.io/Statement/v1" {
+        return .Err("statement _type is not in-toto Statement v1: ${statement_type}")
+    }
+    let predicate_type = match dsse_json_string_field(doc, "predicateType") {
+        .Ok(v) => v,
+        .Err(m) => return .Err(m),
+    }
+    if predicate_type != "https://slsa.dev/provenance/v1" {
+        return .Err("predicateType is not SLSA provenance v1: ${predicate_type}")
+    }
+    let subject_index = dsse_json_field_index(doc, "subject")
+    let subject_doc = doc.children[subject_index.to_u64()]
+    if subject_doc.kind != "array" || subject_doc.children.is_empty()
+        || subject_doc.children.len() > 10000 {
+        return .Err("statement subject must be an array of 1..10000")
+    }
+    let subjects = Vec.new<ChecksumEntry>()
+    for entry in subject_doc.children {
+        e = dsse_json_exact_keys(entry, ["name", "digest"])
+        if !e.is_empty() { return .Err("statement subject: ${e}") }
+        let name = match dsse_json_string_field(entry, "name") {
+            .Ok(v) => v,
+            .Err(m) => return .Err(m),
+        }
+        e = artifact_name_error(name)
+        if !e.is_empty() { return .Err("statement subject: ${e}") }
+        let digest_index = dsse_json_field_index(entry, "digest")
+        let digest_doc = entry.children[digest_index.to_u64()]
+        e = dsse_json_exact_keys(digest_doc, ["sha256"])
+        if !e.is_empty() { return .Err("statement subject digest: ${e}") }
+        let digest = match dsse_json_string_field(digest_doc, "sha256") {
+            .Ok(v) => v,
+            .Err(m) => return .Err(m),
+        }
+        if !is_sha256_hex(digest) {
+            return .Err("statement subject sha256 is malformed: ${name}")
+        }
+        subjects.push(ChecksumEntry { name: name, sha256: digest, size: 0 })
+    }
+    e = entries_error(subjects)
+    if !e.is_empty() { return .Err("statement subjects: ${e}") }
+    let sorted_subjects = sort_entries(subjects)
+    let si: u64 = 0
+    loop {
+        if si + 1 >= sorted_subjects.len() { break }
+        if sorted_subjects[si + 1].name.starts_with("${sorted_subjects[si].name}/") {
+            return .Err("statement subject is an ancestor of another subject: ${sorted_subjects[si].name}")
+        }
+        si = si + 1
+    }
+    let predicate_index = dsse_json_field_index(doc, "predicate")
+    let predicate = doc.children[predicate_index.to_u64()]
+    e = dsse_json_exact_keys(predicate, ["buildDefinition", "runDetails"])
+    if !e.is_empty() { return .Err("statement predicate: ${e}") }
+    let build_index = dsse_json_field_index(predicate, "buildDefinition")
+    let build = predicate.children[build_index.to_u64()]
+    e = dsse_json_exact_keys(build, ["buildType", "externalParameters",
+        "internalParameters", "resolvedDependencies"])
+    if !e.is_empty() { return .Err("statement buildDefinition: ${e}") }
+    let build_type = match dsse_json_string_field(build, "buildType") {
+        .Ok(v) => v,
+        .Err(m) => return .Err(m),
+    }
+    e = builder_uri_error(build_type)
+    if !e.is_empty() { return .Err("statement buildType: ${e}") }
+    let params_index = dsse_json_field_index(build, "externalParameters")
+    let params = build.children[params_index.to_u64()]
+    if params.kind != "object" || params.keys.len() > 256 {
+        return .Err("statement externalParameters must be an object of at most 256")
+    }
+    let sequence_text = ""
+    let pi: u64 = 0
+    loop {
+        if pi >= params.keys.len() { break }
+        if params.children[pi].kind != "string" {
+            return .Err("statement external parameter must be a string: ${params.keys[pi]}")
+        }
+        if ascii_lower(params.keys[pi]) == "sequence" {
+            if params.keys[pi] != "sequence" || !sequence_text.is_empty() {
+                return .Err("statement sequence parameter is malformed")
+            }
+            sequence_text = params.children[pi].text.clone()
+        }
+        pi = pi + 1
+    }
+    if sequence_text.is_empty() {
+        return .Err("statement carries no sequence parameter (rollback anchor missing)")
+    }
+    let sequence = match dsse_sequence_value(sequence_text) {
+        .Ok(v) => v,
+        .Err(m) => return .Err(m),
+    }
+    let internal_index = dsse_json_field_index(build, "internalParameters")
+    let internal = build.children[internal_index.to_u64()]
+    if internal.kind != "object" || !internal.keys.is_empty() {
+        return .Err("statement internalParameters must be an empty object")
+    }
+    let deps_index = dsse_json_field_index(build, "resolvedDependencies")
+    let deps = build.children[deps_index.to_u64()]
+    if deps.kind != "array" || deps.children.len() > 10001 {
+        return .Err("statement resolvedDependencies must be an array")
+    }
+    for dep in deps.children {
+        if dep.kind != "object" || dep.keys.is_empty() || dep.keys.len() > 2
+            || dsse_json_field_index(dep, "uri") < 0 {
+            return .Err("statement resolved dependency is malformed")
+        }
+        for dep_key in dep.keys {
+            if dep_key != "uri" && dep_key != "digest" {
+                return .Err("statement resolved dependency has extra key: ${dep_key}")
+            }
+        }
+        let uri = match dsse_json_string_field(dep, "uri") {
+            .Ok(v) => v,
+            .Err(m) => return .Err(m),
+        }
+        e = uri_error(uri)
+        if !e.is_empty() { return .Err("statement resolved dependency: ${e}") }
+    }
+    let run_index = dsse_json_field_index(predicate, "runDetails")
+    let run = predicate.children[run_index.to_u64()]
+    if run.kind != "object" || run.keys.is_empty() || run.keys.len() > 2
+        || dsse_json_field_index(run, "builder") < 0 {
+        return .Err("statement runDetails is malformed")
+    }
+    for run_key in run.keys {
+        if run_key != "builder" && run_key != "metadata" {
+            return .Err("statement runDetails has extra key: ${run_key}")
+        }
+    }
+    let builder_index = dsse_json_field_index(run, "builder")
+    let builder = run.children[builder_index.to_u64()]
+    e = dsse_json_exact_keys(builder, ["id"])
+    if !e.is_empty() { return .Err("statement builder: ${e}") }
+    let builder_id = match dsse_json_string_field(builder, "id") {
+        .Ok(v) => v,
+        .Err(m) => return .Err(m),
+    }
+    e = builder_uri_error(builder_id)
+    if !e.is_empty() { return .Err("statement builder id: ${e}") }
+    .Ok(DsseStatement { sequence: sequence, subjects: sorted_subjects })
+}
+
+// Fetch a provenance statement envelope and enforce the
+// anti-rollback anchor: the signed sequence must be at least
+// minimum_sequence (pass highest_seen + 1 to refuse replays of
+// the current release, or the lowest acceptable sequence).
+// A validly signed older statement is still refused.
+pub fn dsse_fetch_statement_verified_ed25519(envelope_json: str, key_id: str, public_key: Vec<u8>, minimum_sequence: u64) -> Result<DsseFetched, str> {
+    let fetched = match dsse_fetch_verified_ed25519(envelope_json, key_id, public_key) {
+        .Ok(v) => v,
+        .Err(m) => return .Err(m),
+    }
+    let statement = match dsse_parse_statement(fetched.payload) {
+        .Ok(v) => v,
+        .Err(m) => return .Err(m),
+    }
+    if statement.sequence < minimum_sequence {
+        return .Err("statement sequence ${statement.sequence} is below minimum ${minimum_sequence} (rollback refused)")
+    }
+    .Ok(DsseFetched {
+        payload: fetched.payload,
+        payload_type: fetched.payload_type,
+        key_id: fetched.key_id,
+        sequence: statement.sequence,
+    })
+}
+
+// Walk a caller-collected tree against the signed subjects.
+// Exact set equality: every subject present as a regular file
+// with a matching SHA-256, no extra files, directories only as
+// subject ancestors, and no symlinks or special files — a
+// traversal path ("../", absolute, percent-encoded, backslash,
+// Unicode lookalike) anywhere refuses the whole walk.
+pub fn dsse_walk_verify(envelope_json: str, key_id: str, public_key: Vec<u8>, minimum_sequence: u64, entries: Vec<WalkEntry>) -> Result<DsseFetched, str> {
+    let fetched = match dsse_fetch_statement_verified_ed25519(
+        envelope_json, key_id, public_key, minimum_sequence) {
+        .Ok(v) => v,
+        .Err(m) => return .Err(m),
+    }
+    let statement = match dsse_parse_statement(fetched.payload) {
+        .Ok(v) => v,
+        .Err(m) => return .Err(m),
+    }
+    if entries.is_empty() || entries.len() > 20000 {
+        return .Err("walk entries must be 1..20000")
+    }
+    let seen_keys = Vec.new<str>()
+    let files = Vec.new<ChecksumEntry>()
+    let dirs = Vec.new<str>()
+    let total_bytes: u64 = 0
+    for entry in entries {
+        let e = artifact_name_error(entry.path)
+        if !e.is_empty() { return .Err("walk entry: ${e}") }
+        let dup_key = artifact_dup_key(entry.path)
+        if seen_keys.contains(dup_key) {
+            return .Err("walk entry duplicates another path: ${entry.path}")
+        }
+        seen_keys.push(dup_key)
+        if entry.kind == "dir" {
+            if !entry.data.is_empty() {
+                return .Err("walk directory carries data: ${entry.path}")
+            }
+            dirs.push(entry.path.clone())
+        } else if entry.kind == "file" {
+            total_bytes = total_bytes + entry.data.len()
+            if total_bytes > 268435456 {
+                return .Err("walk tree exceeds 256 MiB")
+            }
+            files.push(ChecksumEntry {
+                name: entry.path.clone(),
+                sha256: sha256_hex(entry.data),
+                size: entry.data.len(),
+            })
+        } else {
+            return .Err("walk entry kind is not file/dir (symlink/special refused): ${entry.path} (${entry.kind})")
+        }
+    }
+    if files.is_empty() {
+        return .Err("walk tree contains no files")
+    }
+    let e = entries_error(files)
+    if !e.is_empty() { return .Err("walk files: ${e}") }
+    let actual = sort_entries(files)
+    let expected = statement.subjects
+    if actual.len() != expected.len() {
+        return .Err("walk file set differs from signed subjects: ${actual.len()} files vs ${expected.len()} subjects")
+    }
+    let i: u64 = 0
+    loop {
+        if i >= expected.len() { break }
+        if actual[i].name != expected[i].name {
+            return .Err("walk file set differs from signed subjects at ${expected[i].name} (found ${actual[i].name})")
+        }
+        if actual[i].sha256 != expected[i].sha256 {
+            return .Err("walk digest mismatch for ${expected[i].name}")
+        }
+        i = i + 1
+    }
+    for dir in dirs {
+        let prefix = "${dir}/"
+        let found = for subject in expected {
+            if subject.name.starts_with(prefix) {
+                break true
+            }
+        } else { false }
+        if !found {
+            return .Err("walk directory is not an ancestor of any subject: ${dir}")
+        }
+    }
+    .Ok(fetched)
 }

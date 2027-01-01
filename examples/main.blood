@@ -2,8 +2,8 @@ namespace bloodstack_release
 
 // Runnable example: a miniature release pipeline. Checksums for two
 // artifacts, verification, both SBOM formats, an SLSA provenance
-// statement wrapped in a DSSE envelope (demo signature only — a
-// real builder signs dsse_pae() output with its own key), a version
+// statement signed into a DSSE envelope with a demo seed, then
+// fetched and walk-verified, a version
 // bump from conventional commits, and a changelog insertion.
 // Run with: blood run
 pub fn main() needs { std.sys.Stdio } fails { std.sys.IoError } {
@@ -67,7 +67,8 @@ pub fn main() needs { std.sys.Stdio } fails { std.sys.IoError } {
     provenance.finished_on = "2026-12-31T00:02:30Z"
     provenance.source_uri = "git+https://github.com/example/app"
     provenance.source_git_commit = "0123456789abcdef0123456789abcdef01234567"
-    provenance.parameters = [NameValue.new("target", "release")]
+    provenance.parameters = [NameValue.new("sequence", "1"),
+        NameValue.new("target", "release")]
     provenance.materials = [Material.new("https://example.com/toolchain.tar.gz", sha256_hex_str("toolchain"))]
     match validate_provenance(provenance) {
         .Ok(_) => {},
@@ -77,20 +78,32 @@ pub fn main() needs { std.sys.Stdio } fails { std.sys.IoError } {
         .Ok(v) => std.sys.Stdio.write_out("SLSA provenance statement:\n${v}\n")?,
         .Err(m) => std.sys.Stdio.write_out("provenance failed: ${m}\n")?,
     }
-    match provenance_statement_json(provenance) {
-        .Ok(statement) => {
-            let pae = dsse_pae(DSSE_PAYLOAD_TYPE, bytes_of(statement))
-            std.sys.Stdio.write_out("sign these PAE bytes (${pae.len()} bytes) with the builder key\n\n")?
-        },
-        .Err(_) => {},
+    // Demo seed only: a real builder loads its Ed25519 seed from
+    // its key store, never from source.
+    let demo_seed = Vec.filled<u8>(32, 7)
+    let demo_seed_arr: [u8; 32] = [7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7,
+        7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7]
+    let demo_public = Vec.new<u8>()
+    for b in std.crypto.ed25519_public(demo_seed_arr) {
+        demo_public.push(b)
     }
-    let demo_sig = DsseSignature.new(
-        "demo-key",
-        base64_encode(bytes_of("demo-signature-not-a-real-signature-demo-signature-not-real!!")),
-    )
-    match provenance_envelope_json(provenance, [demo_sig]) {
-        .Ok(v) => std.sys.Stdio.write_out("DSSE envelope (demo signature):\n${v}\n")?,
-        .Err(m) => std.sys.Stdio.write_out("envelope failed: ${m}\n")?,
+    match dsse_sign_provenance_ed25519(provenance, "demo-key", demo_seed) {
+        .Ok(envelope) => {
+            std.sys.Stdio.write_out("DSSE envelope (demo seed):\n${envelope}\n")?
+            let tree: Vec<WalkEntry> = [
+                WalkEntry.dir("dist"),
+                WalkEntry.file("dist/app-1.3.0.tar.gz",
+                    bytes_of("fake tarball bytes")),
+                WalkEntry.file("dist/app-1.3.0.zip",
+                    bytes_of("fake zip bytes")),
+            ]
+            match dsse_walk_verify(envelope, "demo-key", demo_public, 1, tree) {
+                .Ok(fetched) => std.sys.Stdio.write_out(
+                    "fetch+walk ok: sequence ${fetched.sequence}, ${fetched.payload.len()} payload bytes\n\n")?,
+                .Err(m) => std.sys.Stdio.write_out("fetch+walk failed: ${m}\n")?,
+            }
+        },
+        .Err(m) => std.sys.Stdio.write_out("signing failed: ${m}\n")?,
     }
 
     let commits: Vec<str> = [

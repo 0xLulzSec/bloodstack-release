@@ -1609,3 +1609,220 @@ test "audit11: dsse verified envelope, payload cap, material dup keys" {
     r.materials = [Material.new("git+https://GITHUB.com/example/app", sha256_hex_str("a"))]
     assert validate_provenance(r) is .Err(_)
 }
+
+fn dsse_test_seed() -> Vec<u8> {
+    Vec.filled<u8>(32, 7)
+}
+
+fn dsse_test_public_key() -> Vec<u8> {
+    let seed: [u8; 32] = [7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7,
+        7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7]
+    vec_of_32(std.crypto.ed25519_public(seed))
+}
+
+fn dsse_test_provenance(sequence: str) -> Provenance {
+    let p = provenance_fixture()
+    p.parameters = [NameValue.new("sequence", sequence),
+        NameValue.new("target", "release")]
+    p
+}
+
+fn dsse_test_walk_entries() -> Vec<WalkEntry> {
+    [
+        WalkEntry.dir("dist"),
+        WalkEntry.file("README.md", bytes_of("hello world")),
+        WalkEntry.file("dist/a.tar.gz", bytes_of("")),
+        WalkEntry.file("dist/b.zip", bytes_of("abc")),
+    ]
+}
+
+test "dsse sign fetch walk roundtrip" {
+    let envelope = ok_str(dsse_sign_provenance_ed25519(
+        dsse_test_provenance("42"), "key-1", dsse_test_seed()))
+    let fetched = dsse_fetch_verified_ed25519(
+        envelope, "key-1", dsse_test_public_key())
+    assert fetched is .Ok(v) && v.sequence == 0
+        && v.payload_type == DSSE_PAYLOAD_TYPE
+    let statement = dsse_fetch_statement_verified_ed25519(
+        envelope, "key-1", dsse_test_public_key(), 42)
+    assert statement is .Ok(v) && v.sequence == 42
+    let walked = dsse_walk_verify(envelope, "key-1",
+        dsse_test_public_key(), 42, dsse_test_walk_entries())
+    assert walked is .Ok(v) && v.sequence == 42
+    // Plain payload sign/fetch.
+    let plain = ok_str(dsse_sign_ed25519(bytes_of("{}"), "",
+        "key-1", dsse_test_seed()))
+    assert dsse_fetch_verified_ed25519(plain, "key-1",
+        dsse_test_public_key()) is .Ok(_)
+}
+
+test "adversarial: dsse alg and payload-type substitution refused" {
+    let envelope = ok_str(dsse_sign_provenance_ed25519(
+        dsse_test_provenance("42"), "key-1", dsse_test_seed()))
+    let public_key = dsse_test_public_key()
+    // Payload-type substitution, including an alg parameter.
+    for bad_type in ["text/plain", "application/vnd.in-toto+json;alg=none",
+        "APPLICATION/VND.IN-TOTO+JSON", "application/vnd.in-toto+json "] {
+        let mutated = envelope.replace(DSSE_PAYLOAD_TYPE, bad_type)
+        assert dsse_fetch_verified_ed25519(mutated, "key-1",
+            public_key) is .Err(_)
+    }
+    // Injected alg field at envelope level and signature level.
+    let alg_top = envelope.replace("\"payloadType\"",
+        "\"alg\": \"none\", \"payloadType\"")
+    assert dsse_fetch_verified_ed25519(alg_top, "key-1",
+        public_key) is .Err(_)
+    let alg_sig = envelope.replace("\"keyid\"",
+        "\"alg\": \"none\", \"keyid\"")
+    assert dsse_fetch_verified_ed25519(alg_sig, "key-1",
+        public_key) is .Err(_)
+    // Duplicate key, including the unicode-escaped spelling.
+    let dup = envelope.replace("\"payloadType\"",
+        "\"payload\": \"e30=\", \"payloadType\"")
+    assert dsse_fetch_verified_ed25519(dup, "key-1",
+        public_key) is .Err(_)
+    let dup_escaped = envelope.replace("\"payloadType\"",
+        "\"pay\\u006coad\": \"e30=\", \"payloadType\"")
+    assert dsse_fetch_verified_ed25519(dup_escaped, "key-1",
+        public_key) is .Err(_)
+    // Wrong key id, trailing data, non-canonical base64 payload.
+    assert dsse_fetch_verified_ed25519(envelope, "other-key",
+        public_key) is .Err(_)
+    assert dsse_fetch_verified_ed25519("${envelope}{}", "key-1",
+        public_key) is .Err(_)
+    let statement = ok_str(provenance_statement_json(
+        dsse_test_provenance("42")))
+    let payload_b64 = base64_encode(bytes_of(statement))
+    let unpadded = payload_b64.replace("=", "")
+    assert dsse_fetch_verified_ed25519(
+        envelope.replace(payload_b64, unpadded), "key-1",
+        public_key) is .Err(_)
+}
+
+test "adversarial: dsse tamper refused" {
+    let envelope = ok_str(dsse_sign_provenance_ed25519(
+        dsse_test_provenance("42"), "key-1", dsse_test_seed()))
+    let public_key = dsse_test_public_key()
+    // Same signature over a different (validly shaped) payload.
+    let other = ok_str(provenance_statement_json(
+        dsse_test_provenance("43")))
+    let statement = ok_str(provenance_statement_json(
+        dsse_test_provenance("42")))
+    let swapped = envelope.replace(base64_encode(bytes_of(statement)),
+        base64_encode(bytes_of(other)))
+    assert dsse_fetch_verified_ed25519(swapped, "key-1",
+        public_key) is .Err(_)
+    // Signature from a different key over the same payload.
+    let foreign = ok_str(dsse_sign_provenance_ed25519(
+        dsse_test_provenance("42"), "key-1", Vec.filled<u8>(32, 9)))
+    assert dsse_fetch_verified_ed25519(foreign, "key-1",
+        public_key) is .Err(_)
+    // Duplicate sequence key inside a correctly signed statement:
+    // signing raw bytes bypasses provenance validation, fetch must
+    // still refuse the ambiguous statement.
+    let dup_sequence = statement.replace(
+        "\"sequence\": \"42\"",
+        "\"sequence\": \"42\", \"sequence\": \"99\"")
+    let dup_envelope = ok_str(dsse_sign_ed25519(
+        bytes_of(dup_sequence), "", "key-1", dsse_test_seed()))
+    assert dsse_fetch_statement_verified_ed25519(dup_envelope,
+        "key-1", public_key, 1) is .Err(_)
+    // Subject digest substitution inside a correctly signed
+    // statement is caught by walk against the real tree.
+    let bad_digest = statement.replace(sha256_hex_str("abc"),
+        sha256_hex_str("evil"))
+    let bad_envelope = ok_str(dsse_sign_ed25519(
+        bytes_of(bad_digest), "", "key-1", dsse_test_seed()))
+    assert dsse_walk_verify(bad_envelope, "key-1", public_key, 1,
+        dsse_test_walk_entries()) is .Err(_)
+}
+
+test "adversarial: dsse rollback refused" {
+    let envelope = ok_str(dsse_sign_provenance_ed25519(
+        dsse_test_provenance("42"), "key-1", dsse_test_seed()))
+    let public_key = dsse_test_public_key()
+    assert dsse_fetch_statement_verified_ed25519(envelope, "key-1",
+        public_key, 43) is .Err(_)
+    assert dsse_fetch_statement_verified_ed25519(envelope, "key-1",
+        public_key, 42) is .Ok(_)
+    assert dsse_walk_verify(envelope, "key-1", public_key, 100,
+        dsse_test_walk_entries()) is .Err(_)
+    // Unanchored or malformed sequences are not signable.
+    let no_sequence = provenance_fixture()
+    assert dsse_sign_provenance_ed25519(no_sequence, "key-1",
+        dsse_test_seed()) is .Err(_)
+    for bad in ["0", "042", "-1", "4.2", "", "18446744073709551616"] {
+        assert dsse_sign_provenance_ed25519(
+            dsse_test_provenance(bad), "key-1",
+            dsse_test_seed()) is .Err(_)
+    }
+    let wrong_case = provenance_fixture()
+    wrong_case.parameters = [NameValue.new("Sequence", "42")]
+    assert dsse_sign_provenance_ed25519(wrong_case, "key-1",
+        dsse_test_seed()) is .Err(_)
+}
+
+test "adversarial: dsse walk traversal and tree attacks refused" {
+    let envelope = ok_str(dsse_sign_provenance_ed25519(
+        dsse_test_provenance("42"), "key-1", dsse_test_seed()))
+    let public_key = dsse_test_public_key()
+    for bad_path in ["../evil", "/etc/passwd", "dist/../evil",
+        "%2e%2e%2fevil", "dist\\evil", "./dist/b.zip",
+        "dist//b.zip", "dist/b.zip/", "C:/evil"] {
+        let entries = dsse_test_walk_entries()
+        entries.push(WalkEntry.file(bad_path, bytes_of("x")))
+        assert dsse_walk_verify(envelope, "key-1", public_key, 1,
+            entries) is .Err(_)
+    }
+    // Symlink / special kinds refuse even at a subject path.
+    for bad_kind in ["symlink", "fifo", "device", ""] {
+        let entries: Vec<WalkEntry> = [
+            WalkEntry.file("README.md", bytes_of("hello world")),
+            WalkEntry.file("dist/a.tar.gz", bytes_of("")),
+            WalkEntry.new("dist/b.zip", bad_kind, bytes_of("abc")),
+        ]
+        assert dsse_walk_verify(envelope, "key-1", public_key, 1,
+            entries) is .Err(_)
+    }
+    // Extra, missing, mismatched, duplicate-folded, stray dir.
+    let extra = dsse_test_walk_entries()
+    extra.push(WalkEntry.file("extra.txt", bytes_of("x")))
+    assert dsse_walk_verify(envelope, "key-1", public_key, 1,
+        extra) is .Err(_)
+    let missing: Vec<WalkEntry> = [
+        WalkEntry.file("README.md", bytes_of("hello world")),
+        WalkEntry.file("dist/a.tar.gz", bytes_of("")),
+    ]
+    assert dsse_walk_verify(envelope, "key-1", public_key, 1,
+        missing) is .Err(_)
+    let mismatched: Vec<WalkEntry> = [
+        WalkEntry.file("README.md", bytes_of("hello world")),
+        WalkEntry.file("dist/a.tar.gz", bytes_of("")),
+        WalkEntry.file("dist/b.zip", bytes_of("abd")),
+    ]
+    assert dsse_walk_verify(envelope, "key-1", public_key, 1,
+        mismatched) is .Err(_)
+    let folded = dsse_test_walk_entries()
+    folded.push(WalkEntry.file("readme.md", bytes_of("hello world")))
+    assert dsse_walk_verify(envelope, "key-1", public_key, 1,
+        folded) is .Err(_)
+    let stray_dir = dsse_test_walk_entries()
+    stray_dir.push(WalkEntry.dir("elsewhere"))
+    assert dsse_walk_verify(envelope, "key-1", public_key, 1,
+        stray_dir) is .Err(_)
+}
+
+test "adversarial: dsse sign refusals" {
+    assert dsse_sign_ed25519(bytes_of("{}"), "", "key-1",
+        Vec.filled<u8>(31, 7)) is .Err(_)
+    assert dsse_sign_ed25519(bytes_of("{}"), "", "key-1",
+        Vec.filled<u8>(33, 7)) is .Err(_)
+    assert dsse_sign_ed25519(bytes_of("{}"), "", "key-1",
+        Vec.filled<u8>(32, 0)) is .Err(_)
+    assert dsse_sign_ed25519(Vec.new<u8>(), "", "key-1",
+        dsse_test_seed()) is .Err(_)
+    assert dsse_sign_ed25519(bytes_of("{}"), "text/plain", "key-1",
+        dsse_test_seed()) is .Err(_)
+    assert dsse_sign_ed25519(bytes_of("{}"), "", "",
+        dsse_test_seed()) is .Err(_)
+}

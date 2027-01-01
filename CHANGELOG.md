@@ -5,13 +5,37 @@ The format follows Keep a Changelog, and versions follow semantic versioning.
 
 ## [Unreleased]
 
+## [0.1.3] - 2027-01-01
+
+### Added
+
+- Real DSSE sign/fetch/walk, fail-closed, on Blood toolchain 0.0.29:
+  `dsse_sign_ed25519` / `dsse_sign_provenance_ed25519` sign the PAE
+  with a caller-supplied Ed25519 seed and self-verify (provenance
+  signing requires a monotonic `sequence` parameter);
+  `dsse_fetch_verified_ed25519` strictly parses envelopes (duplicate
+  keys, injected `alg` fields, payload-type substitution,
+  non-canonical base64, and trailing data refused) and releases the
+  payload only on verification; statement fetch pins the
+  in-toto/SLSA shape and refuses sequence rollback;
+  `dsse_walk_verify` compares signed subjects against a
+  caller-collected tree exactly (traversal paths, symlinks,
+  extra/missing files, and digest mismatches refused). The package
+  keeps `caps: []` — transport and tree collection stay with the
+  caller. CI pins actions/checkout by full SHA on ubuntu-24.04 and
+  verifies the Blood 0.0.29 installer checksum.
+
+## [0.1.2] - 2027-01-01
+
+### Changed
+
+- Workspace toolchain pin moved from Blood 0.0.28 to Blood 0.0.29; package patch version bumped for the 0.0.29 retest. SHA256SUMS regenerated (workflow file excluded; it is landed separately).
+
 ## [0.1.1] - 2027-01-01
 
 ### Added
 
 - NOTICE file with copyright and license attribution, added after the v0.1.0 tag; patch release so the tagged tree carries it.
-
-Tested with Blood toolchain 0.0.28.
 
 
 ## [0.1.0] - 2026-12-31

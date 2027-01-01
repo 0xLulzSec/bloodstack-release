@@ -47,7 +47,7 @@ CycloneDX SBOM:
   "version": 1,
   "metadata": {
     "timestamp": "2026-12-31T00:00:00Z",
-    "tools": [{"vendor": "bloodstack", "name": "bloodstack-release", "version": "0.1.1"}],
+    "tools": [{"vendor": "bloodstack", "name": "bloodstack-release", "version": "0.1.3"}],
     "component": {
       "type": "application",
       "bom-ref": "app@1.3.0",
@@ -99,7 +99,7 @@ SPDX SBOM:
   "documentNamespace": "https://spdx.org/spdxdocs/app-1.3.0-15067e8a94c568b66c7a2a16e56e1c2308edb5e723c72085ca397a956244c2fb",
   "creationInfo": {
     "created": "2026-12-31T00:00:00Z",
-    "creators": ["Tool: bloodstack-release-0.1.1"]
+    "creators": ["Tool: bloodstack-release-0.1.3"]
   },
   "packages": [
     {
@@ -152,6 +152,7 @@ SLSA provenance statement:
     "buildDefinition": {
       "buildType": "https://example.com/buildtypes/blood/v1",
       "externalParameters": {
+        "sequence": "1",
         "target": "release"
       },
       "internalParameters": {},
@@ -167,16 +168,16 @@ SLSA provenance statement:
   }
 }
 
-sign these PAE bytes (1183 bytes) with the builder key
-
-DSSE envelope (demo signature):
+DSSE envelope (demo seed):
 {
-  "payload": "ewogICJfdHlwZSI6ICJodHRwczovL2luLXRvdG8uaW8vU3RhdGVtZW50L3YxIiwKICAic3ViamVjdCI6IFsKICAgIHsibmFtZSI6ICJkaXN0L2FwcC0xLjMuMC50YXIuZ3oiLCAiZGlnZXN0IjogeyJzaGEyNTYiOiAiZjYxZTg1MjJkYmRlNjMwYmEwMzNkNGJhM2ViMDg4YTI3ZjFlYzVmNGY5Y2E5YzVlNTdkZGI4MGY5NjY1N2I1MCJ9fSwKICAgIHsibmFtZSI6ICJkaXN0L2FwcC0xLjMuMC56aXAiLCAiZGlnZXN0IjogeyJzaGEyNTYiOiAiNzZkN2FkOWI1OTAyMDIwNDYxZWU5OTMyMjFlZDhhMjFjZDk4YzQxOGQ4NWQxM2EzMTY0Y2JhMDYwOTQ4ZDRmYiJ9fQogIF0sCiAgInByZWRpY2F0ZVR5cGUiOiAiaHR0cHM6Ly9zbHNhLmRldi9wcm92ZW5hbmNlL3YxIiwKICAicHJlZGljYXRlIjogewogICAgImJ1aWxkRGVmaW5pdGlvbiI6IHsKICAgICAgImJ1aWxkVHlwZSI6ICJodHRwczovL2V4YW1wbGUuY29tL2J1aWxkdHlwZXMvYmxvb2QvdjEiLAogICAgICAiZXh0ZXJuYWxQYXJhbWV0ZXJzIjogewogICAgICAgICJ0YXJnZXQiOiAicmVsZWFzZSIKICAgICAgfSwKICAgICAgImludGVybmFsUGFyYW1ldGVycyI6IHt9LAogICAgICAicmVzb2x2ZWREZXBlbmRlbmNpZXMiOiBbCiAgICAgICAgeyJ1cmkiOiAiZ2l0K2h0dHBzOi8vZ2l0aHViLmNvbS9leGFtcGxlL2FwcCIsICJkaWdlc3QiOiB7ImdpdENvbW1pdCI6ICIwMTIzNDU2Nzg5YWJjZGVmMDEyMzQ1Njc4OWFiY2RlZjAxMjM0NTY3In19LAogICAgICAgIHsidXJpIjogImh0dHBzOi8vZXhhbXBsZS5jb20vdG9vbGNoYWluLnRhci5neiIsICJkaWdlc3QiOiB7InNoYTI1NiI6ICIwZGIzZGU4MmE3MzllNDNhMmI1NjBkMTY2ZDAzN2MzYzAwNjE2MDFiYjE5NDg2NmViNzliMmM4NzA0NWQwMGYyIn19CiAgICAgIF0KICAgIH0sCiAgICAicnVuRGV0YWlscyI6IHsKICAgICAgImJ1aWxkZXIiOiB7ImlkIjogImh0dHBzOi8vYnVpbGRlci5leGFtcGxlLmNvbS9ibG9vZHN0YWNrLXJlbGVhc2UvdjEifSwKICAgICAgIm1ldGFkYXRhIjogeyJpbnZvY2F0aW9uSWQiOiAiYnVpbGQtMjAyNi0xMi0zMS0wMDEiLCAic3RhcnRlZE9uIjogIjIwMjYtMTItMzFUMDA6MDA6MDBaIiwgImZpbmlzaGVkT24iOiAiMjAyNi0xMi0zMVQwMDowMjozMFoifQogICAgfQogIH0KfQo=",
+  "payload": "ewogICJfdHlwZSI6ICJodHRwczovL2luLXRvdG8uaW8vU3RhdGVtZW50L3YxIiwKICAic3ViamVjdCI6IFsKICAgIHsibmFtZSI6ICJkaXN0L2FwcC0xLjMuMC50YXIuZ3oiLCAiZGlnZXN0IjogeyJzaGEyNTYiOiAiZjYxZTg1MjJkYmRlNjMwYmEwMzNkNGJhM2ViMDg4YTI3ZjFlYzVmNGY5Y2E5YzVlNTdkZGI4MGY5NjY1N2I1MCJ9fSwKICAgIHsibmFtZSI6ICJkaXN0L2FwcC0xLjMuMC56aXAiLCAiZGlnZXN0IjogeyJzaGEyNTYiOiAiNzZkN2FkOWI1OTAyMDIwNDYxZWU5OTMyMjFlZDhhMjFjZDk4YzQxOGQ4NWQxM2EzMTY0Y2JhMDYwOTQ4ZDRmYiJ9fQogIF0sCiAgInByZWRpY2F0ZVR5cGUiOiAiaHR0cHM6Ly9zbHNhLmRldi9wcm92ZW5hbmNlL3YxIiwKICAicHJlZGljYXRlIjogewogICAgImJ1aWxkRGVmaW5pdGlvbiI6IHsKICAgICAgImJ1aWxkVHlwZSI6ICJodHRwczovL2V4YW1wbGUuY29tL2J1aWxkdHlwZXMvYmxvb2QvdjEiLAogICAgICAiZXh0ZXJuYWxQYXJhbWV0ZXJzIjogewogICAgICAgICJzZXF1ZW5jZSI6ICIxIiwKICAgICAgICAidGFyZ2V0IjogInJlbGVhc2UiCiAgICAgIH0sCiAgICAgICJpbnRlcm5hbFBhcmFtZXRlcnMiOiB7fSwKICAgICAgInJlc29sdmVkRGVwZW5kZW5jaWVzIjogWwogICAgICAgIHsidXJpIjogImdpdCtodHRwczovL2dpdGh1Yi5jb20vZXhhbXBsZS9hcHAiLCAiZGlnZXN0IjogeyJnaXRDb21taXQiOiAiMDEyMzQ1Njc4OWFiY2RlZjAxMjM0NTY3ODlhYmNkZWYwMTIzNDU2NyJ9fSwKICAgICAgICB7InVyaSI6ICJodHRwczovL2V4YW1wbGUuY29tL3Rvb2xjaGFpbi50YXIuZ3oiLCAiZGlnZXN0IjogeyJzaGEyNTYiOiAiMGRiM2RlODJhNzM5ZTQzYTJiNTYwZDE2NmQwMzdjM2MwMDYxNjAxYmIxOTQ4NjZlYjc5YjJjODcwNDVkMDBmMiJ9fQogICAgICBdCiAgICB9LAogICAgInJ1bkRldGFpbHMiOiB7CiAgICAgICJidWlsZGVyIjogeyJpZCI6ICJodHRwczovL2J1aWxkZXIuZXhhbXBsZS5jb20vYmxvb2RzdGFjay1yZWxlYXNlL3YxIn0sCiAgICAgICJtZXRhZGF0YSI6IHsiaW52b2NhdGlvbklkIjogImJ1aWxkLTIwMjYtMTItMzEtMDAxIiwgInN0YXJ0ZWRPbiI6ICIyMDI2LTEyLTMxVDAwOjAwOjAwWiIsICJmaW5pc2hlZE9uIjogIjIwMjYtMTItMzFUMDA6MDI6MzBaIn0KICAgIH0KICB9Cn0K",
   "payloadType": "application/vnd.in-toto+json",
   "signatures": [
-    {"keyid": "demo-key", "sig": "ZGVtby1zaWduYXR1cmUtbm90LWEtcmVhbC1zaWduYXR1cmUtZGVtby1zaWduYXR1cmUtbm90LXJlYWwhIQ=="}
+    {"keyid": "demo-key", "sig": "Jagw1pX9xTp802PjMrObe7Zg0JDXVpCc0jWDEBRUlMHZXES9mqSgwtjAXevXffk9auPncqu4uuJig2KuUlQuDQ=="}
   ]
 }
+
+fetch+walk ok: sequence 1, 1164 payload bytes
 
 next version after 3 commits: 1.3.0
 
@@ -227,7 +228,7 @@ cp -r "$PWD" "$TMP/ws/bloodstack-release"
 cat > "$TMP/ws/workspace.blood" <<'EOF'
 Workspace {
     members: ["consumer", "bloodstack-release"]
-    toolchain: "0.0.28"
+    toolchain: "0.0.29"
 }
 EOF
 cat > "$TMP/ws/consumer/package.blood" <<'EOF'

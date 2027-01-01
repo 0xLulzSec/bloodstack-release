@@ -6,7 +6,8 @@ and SPDX), SLSA-style provenance attestations with DSSE envelopes,
 and semantic-version / changelog tooling. Pure Blood, no
 dependencies beyond the standard library, and no I/O of its own:
 callers supply artifact bytes, component metadata, timestamps, and
-signatures, and the package produces the release documents.
+signing seeds / verification keys, and envelope bytes, and the
+package produces and verifies the release documents.
 
 Every generated document is deterministic — sorted, canonical
 timestamps, fixed formatting — so the same inputs always produce
@@ -49,8 +50,26 @@ timestamps are errors, never silently repaired.
   Packaging is not verification: `dsse_verify_ed25519` and
   `dsse_envelope_json_verified_ed25519` check an Ed25519
   signature over the PAE against the signer's public key and
-  refuse to package a signature that does not verify. Signing
-  and key management stay with the caller.
+  refuse to package a signature that does not verify.
+  `dsse_sign_ed25519` / `dsse_sign_provenance_ed25519` sign the
+  PAE with a caller-supplied 32-byte Ed25519 seed (all-zero
+  placeholder seeds refused) and self-verify before returning
+  the envelope; provenance signing requires exactly one
+  `sequence` external parameter (decimal, >= 1) as the
+  anti-rollback anchor. `dsse_fetch_verified_ed25519` strictly
+  parses an envelope — duplicate keys (including unicode-escaped
+  spellings), extra fields such as an injected `alg`, a
+  substituted `payloadType`, non-canonical base64, and trailing
+  data are refused — and releases the payload only when the
+  named key's signature verifies.
+  `dsse_fetch_statement_verified_ed25519` additionally pins the
+  in-toto Statement v1 / SLSA Provenance v1 shape and refuses a
+  signed sequence below the caller's minimum (rollback), and
+  `dsse_walk_verify` compares the signed subject set against a
+  caller-collected tree exactly: traversal paths, symlinks or
+  special files, extra/missing files, stray directories, and
+  digest mismatches are errors. Key management and transport
+  stay with the caller.
 - **Versioning.** Strict SemVer 2.0.0 parsing (optional leading
   `v`), precedence comparison including the prerelease chain
   (build metadata ignored, per spec), an additive
@@ -76,7 +95,7 @@ lives in `examples/`. It is **not tagged or published yet** — the
 local release gate is prepared (see [RELEASE-GATE.md](RELEASE-GATE.md))
 and the publish path after final approval is git tag → bloodbank →
 blood.supply. No release tag exists yet for this package (local
-development version 0.1.1), so there is no pinned
+development version 0.1.3), so there is no pinned
 `blood pkg add github:…@vX.Y.Z` install to copy today.
 
 Vendor the package inside your checkout as a workspace member and
@@ -98,7 +117,7 @@ toolchain):
 ```blood
 Workspace {
     members: ["app", "bloodstack-release"]
-    toolchain: "0.0.28"
+    toolchain: "0.0.29"
 }
 ```
 
@@ -127,10 +146,11 @@ pub fn release_notes() -> Result<str, str> {
 
 See `examples/main.blood` for a complete miniature release
 pipeline — checksums, verification, both SBOM formats, a provenance
-statement in a DSSE envelope, a commit-derived version bump, and a
-changelog insertion — and run it with `cd examples && blood run`.
-The example envelope carries a clearly-labelled demo signature, not
-a real one.
+statement signed into a DSSE envelope and then fetched and
+walk-verified, a commit-derived version bump, and a changelog
+insertion — and run it with `cd examples && blood run`. The example
+signs with a clearly-labelled demo seed; never sign a real release
+with a seed printed in source.
 
 ## Conventions and limits
 
@@ -152,11 +172,15 @@ a real one.
   not license expressions); `LicenseRef-`/`DocumentRef-...:LicenseRef-`
   suffixes must be real idstrings; redundant or deeply nested
   parentheses are refused.
-- The package does not sign, fetch dependency
-  metadata, or walk a filesystem. It formats and validates what
-  the caller gives it; key management and artifact collection are
-  the caller's responsibility. Envelope packaging does refuse empty
-  or duplicate key ids and implausibly short signatures, and
+- The package keeps `caps: []`: it does no network or filesystem
+  IO of its own. The caller transports envelope bytes and
+  collects tree entries (`WalkEntry` file/dir records); signing,
+  strict envelope/statement fetch with anti-rollback sequence
+  enforcement, and exact subject-tree walk verification happen
+  inside the package, fail-closed. Key management and artifact
+  collection remain the caller's responsibility. Envelope
+  packaging does refuse empty or duplicate key ids and
+  implausibly short signatures, and
   `validate_provenance_release` requires digest-pinned source and
   materials for release-mode provenance.
 - Unaudited. Review before relying on it for release integrity.
@@ -230,7 +254,14 @@ Inputs that used to slip through are now refused:
 - DSSE envelopes accept only the
   `application/vnd.in-toto+json` payload type and payloads up
   to 16 MiB; use the verified-envelope entry point when the
-  envelope will be treated as an attestation.
+  envelope will be treated as an attestation. Fetch refuses
+  algorithm/type substitution (extra `alg` fields, substituted
+  or parameterized `payloadType`), duplicate JSON keys in any
+  spelling, non-canonical base64, and trailing data; statement
+  fetch refuses sequences below the caller's minimum even when
+  validly signed, and walk refuses traversal paths, symlinks,
+  and any file-set or digest divergence from the signed
+  subjects.
 - Artifact names refuse percent-encoding and Unicode path
   lookalikes (fullwidth/division slash, dot leaders); duplicate
   detection folds Greek, Cyrillic, fullwidth, and Latin case.
@@ -241,12 +272,12 @@ Inputs that used to slip through are now refused:
 ## Development
 
 ```bash
-blood test --release    # 67 tests
+blood test --release    # 73 tests
 cd examples && blood run     # miniature release pipeline demo
 scripts/release-gate.sh --with-tests
 ```
 
-Tested with Blood toolchain 0.0.28. The demo manifest was verified
+Tested with Blood toolchain 0.0.29. The demo manifest was verified
 externally with GNU `sha256sum -c`, and the generated CycloneDX,
 SPDX, provenance, and DSSE documents parse as JSON with the DSSE
 payload decoding back to the provenance statement.

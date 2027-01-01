@@ -13,7 +13,7 @@ Publish path (after the owner's single final approval):
 
 ```bash
 scripts/release-gate.sh              # verify tag/checksum/library gate
-scripts/release-gate.sh v0.1.1 --with-tests
+scripts/release-gate.sh v0.1.3 --with-tests
 scripts/release-gate.sh --write-checksums   # regenerate SHA256SUMS locally
 ```
 
@@ -21,7 +21,7 @@ The gate fails closed on: root package gaining an `entry` or losing
 `caps: []`; tag != `package.blood` version; examples version drift;
 a non-empty Unreleased changelog section (any bullet style or
 prose, not just "- "); top changelog release
-heading != manifest version; toolchain 0.0.28 pin missing from
+heading != manifest version; toolchain 0.0.29 pin missing from
 `workspace.blood`, CI, README, or CHANGELOG; README install pin
 != `@v<version>` (including `@v0.1`-style and branch pins);
 duplicate manifest fields or block comments the gate parse
