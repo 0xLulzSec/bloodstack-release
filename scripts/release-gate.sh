@@ -88,7 +88,7 @@ esac
 
 # --- toolchain pin consistent everywhere it is claimed
 for f in workspace.blood .github/workflows/ci.yml README.md CHANGELOG.md; do
-    grep -Fq "0.0.28" "$f" || fail "$f does not pin/claim toolchain 0.0.28"
+    grep -Fq "0.0.29" "$f" || fail "$f does not pin/claim toolchain 0.0.29"
 done
 
 # --- CI supply-chain pins: action by full SHA, installer by
@@ -115,7 +115,7 @@ awk -v ver="$version" '
     /^## \[/ { if (in_top) exit; if ($0 ~ "^## \\[" ver "\\]") in_top=1; next }
     in_top && /0\.0\.28/ { found=1 }
     END { exit(found ? 0 : 1) }
-' CHANGELOG.md || fail "CHANGELOG top section [$version] has no toolchain 0.0.28 line"
+' CHANGELOG.md || fail "CHANGELOG top section [$version] has no toolchain 0.0.29 line"
 
 # --- README install pin matches the tag this gate prepares,
 # or the README honestly states no tag exists yet (pre-approval
@@ -193,7 +193,7 @@ if [ "$with_tests" = 1 ]; then
     cat > "$tmp/workspace.blood" <<EOF
 Workspace {
     members: [".", "vendor/bloodstack-release"]
-    toolchain: "0.0.28"
+    toolchain: "0.0.29"
 }
 EOF
     cat > "$tmp/package.blood" <<EOF
