@@ -180,18 +180,13 @@ fi
 
 # --- SHA256SUMS: completeness first, then content
 list_files() {
-    # .github/workflows/ci.yml is deliberately not covered:
-    # workflow files cannot be updated by the snapshot push
-    # path used for this repo, so a sums entry for the local
-    # ci.yml could never verify against the pushed tree (and
-    # an entry for the pushed ci.yml could never verify
-    # locally). The gate still pin-checks ci.yml directly
-    # above; SHA256SUMS covers every other package file, so
-    # it verifies identically locally and on the pushed tree.
+    # SHA256SUMS covers every package file, including
+    # .github/workflows/ci.yml and .github/CODEOWNERS
+    # (governance sweep); the gate also pin-checks ci.yml
+    # directly above.
     find . -type f \
         -not -path './.git/*' -not -path './.blood/*' \
         -not -path './examples/.blood/*' \
-        -not -path './.github/workflows/ci.yml' \
         -not -name 'SHA256SUMS' -not -name 'SHA256SUMS.tmp' -not -name 'SHA256SUMS.tmp.*' \
         | sed 's|^\./||' | LC_ALL=C sort
 }
